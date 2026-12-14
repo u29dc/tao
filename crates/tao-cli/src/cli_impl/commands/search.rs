@@ -42,10 +42,3 @@ pub(crate) fn handle(args: SearchArgs, runtime: &mut RuntimeMode) -> Result<Comm
         args: serde_json::to_value(result).context("serialize search result")?,
     })
 }
-
-pub(in crate::cli_impl) fn dispatch(
-    args: SearchArgs,
-    runtime: &mut RuntimeMode,
-) -> Result<CommandResult> {
-    handle(args, runtime)
-}

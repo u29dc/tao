@@ -241,10 +241,3 @@ pub(crate) fn health_blocked_error(
     )
     .into()
 }
-
-pub(in crate::cli_impl) fn dispatch(
-    args: HealthArgs,
-    runtime: &mut RuntimeMode,
-) -> Result<CommandResult> {
-    handle(args, runtime)
-}

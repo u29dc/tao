@@ -234,7 +234,36 @@ fn parse_view_mapping(
     }
     let mut filters = defaults.filters.clone();
     filters.extend(parse_filters(mapping, view_index)?);
-    let sorts = parse_sorts(mapping, view_index)?;
+    let mut sorts = parse_sorts(mapping, view_index)?;
+    // Obsidian groups the display, preserving every file. Tao's group_by
+    // instead collapses members into aggregate rows, which would lose data.
+    if let Some(group) = mapping.get("groupBy") {
+        if mapping.contains_key("group_by") || mapping.contains_key("aggregates") {
+            return Err(BaseParseError::UnsupportedValue {
+                view_index,
+                field: "groupBy".into(),
+                value: "cannot combine display grouping with aggregate grouping".into(),
+            });
+        }
+        let group = group
+            .as_mapping()
+            .ok_or_else(|| BaseParseError::InvalidFieldType {
+                view_index,
+                field: "groupBy".into(),
+                expected: "mapping",
+            })?;
+        validate_mapping_fields(group, &["property", "direction"], view_index, "groupBy")?;
+        let key = required_string_field(group, view_index, "property", "groupBy")?;
+        let direction = required_string_field(group, view_index, "direction", "groupBy")?;
+        sorts.insert(
+            0,
+            BaseSortClause {
+                key: normalize_obsidian_field_key(&key),
+                direction: parse_sort_direction(&direction, view_index, "groupBy")?,
+                null_order: BaseNullOrder::First,
+            },
+        );
+    }
     let columns = parse_columns(mapping, view_index)?;
     let group_by = parse_group_by(mapping, view_index)?;
     let aggregates = parse_aggregates(mapping, view_index)?;
@@ -296,13 +325,17 @@ fn parse_filter_op(raw: &str, view_index: usize) -> Result<BaseFilterOp, BasePar
     }
 }
 
-fn parse_sort_direction(raw: &str, view_index: usize) -> Result<BaseSortDirection, BaseParseError> {
+fn parse_sort_direction(
+    raw: &str,
+    view_index: usize,
+    field: &str,
+) -> Result<BaseSortDirection, BaseParseError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "asc" => Ok(BaseSortDirection::Asc),
         "desc" => Ok(BaseSortDirection::Desc),
         unsupported => Err(BaseParseError::UnsupportedValue {
             view_index,
-            field: "sorts[].direction".to_string(),
+            field: format!("{field}.direction"),
             value: unsupported.to_string(),
         }),
     }
@@ -719,7 +752,9 @@ fn parse_sorts(
             required_string_field(sort_map, view_index, "property", "sorts[]")?
         };
         let direction = match sort_map.get("direction") {
-            Some(Value::String(direction)) => parse_sort_direction(direction, view_index)?,
+            Some(Value::String(direction)) => {
+                parse_sort_direction(direction, view_index, "sorts[]")?
+            }
             Some(_) => {
                 return Err(BaseParseError::InvalidFieldType {
                     view_index,
@@ -1145,6 +1180,7 @@ fn parse_extras(
                 | "columns"
                 | "order"
                 | "columnSize"
+                | "groupBy"
                 | "group_by"
                 | "aggregates"
                 | "relations"

@@ -556,25 +556,6 @@ impl ContentIndexService {
         case_policy: CasePolicy,
         cancelled: &AtomicBool,
     ) -> Result<ContentRefreshReport, ContentError> {
-        pool::drain(pool::DrainRequest {
-            connection,
-            vault_root,
-            spool_root,
-            budget,
-            case_policy,
-            cancelled,
-        })
-    }
-
-    fn process_worker_cancellable(
-        &self,
-        connection: &mut Connection,
-        vault_root: &Path,
-        spool_root: &Path,
-        budget: Duration,
-        case_policy: CasePolicy,
-        cancelled: &AtomicBool,
-    ) -> Result<ContentRefreshReport, ContentError> {
         if budget.is_zero() || cancelled.load(Ordering::Relaxed) {
             return self.status(connection);
         }
@@ -593,8 +574,39 @@ impl ContentIndexService {
                 .map_err(|error| ContentError::Invalid(error.to_string()))?;
         }
         transaction.commit()?;
-        drop(publication);
+        // Recover leases and sweep once per drain, under the publication guard.
+        // Per-worker scans raced other workers and multiplied SQLite writes.
         collect_spool_garbage(connection, spool_root)?;
+        drop(publication);
+        let report = pool::drain(pool::DrainRequest {
+            connection,
+            vault_root,
+            spool_root,
+            budget: deadline.saturating_duration_since(Instant::now()),
+            case_policy,
+            cancelled,
+        })?;
+        if Instant::now() < deadline && !cancelled.load(Ordering::Relaxed) {
+            let _guard = crate::publication_lock::PublicationGuard::acquire_until(
+                connection,
+                deadline,
+                Some(cancelled),
+            )?;
+            collect_spool_garbage(connection, spool_root)?;
+        }
+        Ok(report)
+    }
+
+    fn process_worker_cancellable(
+        &self,
+        connection: &mut Connection,
+        vault_root: &Path,
+        spool_root: &Path,
+        budget: Duration,
+        case_policy: CasePolicy,
+        cancelled: &AtomicBool,
+    ) -> Result<ContentRefreshReport, ContentError> {
+        let deadline = Instant::now() + budget;
         let mut published = 0;
         let mut discarded = 0;
         while Instant::now() < deadline && !cancelled.load(Ordering::Relaxed) {
@@ -840,14 +852,13 @@ impl ContentIndexService {
                     .map_err(|error| ContentError::Invalid(error.to_string()))?;
             }
             transaction.commit()?;
-            if !ContentRepository::retained_spools(connection)?.contains(&job.spool_name) {
+            if !ContentRepository::spool_in_use(connection, &job.spool_name)? {
                 let captured = spool_root.join(&job.spool_name);
                 if captured.is_file() {
                     remove_spool_file(&captured)?;
                 }
             }
         }
-        collect_spool_garbage(connection, spool_root)?;
         let mut report = self.status(connection)?;
         report.published = published;
         report.discarded = discarded;
@@ -1616,7 +1627,9 @@ fn collect_spool_garbage(connection: &Connection, root: &Path) -> Result<(), Con
             }
         }
     }
-    for name in retired {
+    // Completed/failed jobs remain as history. Never request a writer lock
+    // for each of them merely to discover there is nothing to prune.
+    for name in ContentRepository::superseded_spools(connection)? {
         if !root.join(&name).exists() {
             ContentRepository::prune_superseded_spool(connection, &name)?;
         }

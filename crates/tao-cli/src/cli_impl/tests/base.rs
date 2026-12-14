@@ -28,22 +28,7 @@ views:
         fs::write(vault_root.join("notes/contents/index_home.md"), "# Index\n")
             .expect("write index");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let cli = Cli::parse_from([
             "tao",
@@ -111,22 +96,7 @@ views:
         .expect("write invalid base");
         fs::write(vault_root.join("notes/alpha.md"), "# Alpha\n").expect("write note");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let cli = Cli::parse_from([
             "tao",

@@ -284,12 +284,16 @@ fn handle_audit(args: GraphAuditArgs, runtime: &mut RuntimeMode) -> Result<Comma
                 }),
             })
         }
-        "deadends" => {
+        "deadends" | "orphans" => {
             let resolved = args.resolve()?;
             let (total, rows) = with_connection(runtime, &resolved, |connection| {
-                Ok(BacklinkGraphService.deadends_page(connection, args.limit, args.offset)?)
+                Ok(if kind == "deadends" {
+                    BacklinkGraphService.deadends_page(connection, args.limit, args.offset)?
+                } else {
+                    BacklinkGraphService.orphans_page(connection, args.limit, args.offset)?
+                })
             })
-            .map_err(|source| anyhow!("query deadends failed: {source}"))?;
+            .map_err(|source| anyhow!("query {kind} failed: {source}"))?;
             let items = rows
                 .into_iter()
                 .map(|row| {
@@ -303,35 +307,7 @@ fn handle_audit(args: GraphAuditArgs, runtime: &mut RuntimeMode) -> Result<Comma
                 .collect::<Vec<_>>();
             Ok(CommandResult {
                 command: "graph.audit".to_string(),
-                summary: "graph deadends completed".to_string(),
-                args: serde_json::json!({
-                    "total": total,
-                    "limit": args.limit,
-                    "offset": args.offset,
-                    "items": items,
-                }),
-            })
-        }
-        "orphans" => {
-            let resolved = args.resolve()?;
-            let (total, rows) = with_connection(runtime, &resolved, |connection| {
-                Ok(BacklinkGraphService.orphans_page(connection, args.limit, args.offset)?)
-            })
-            .map_err(|source| anyhow!("query orphans failed: {source}"))?;
-            let items = rows
-                .into_iter()
-                .map(|row| {
-                    serde_json::json!({
-                        "file_id": row.file_id,
-                        "path": row.path,
-                        "incoming_resolved": row.incoming_resolved,
-                        "outgoing_resolved": row.outgoing_resolved,
-                    })
-                })
-                .collect::<Vec<_>>();
-            Ok(CommandResult {
-                command: "graph.audit".to_string(),
-                summary: "graph orphans completed".to_string(),
+                summary: format!("graph {kind} completed"),
                 args: serde_json::json!({
                     "total": total,
                     "limit": args.limit,
@@ -420,11 +396,4 @@ fn handle_audit(args: GraphAuditArgs, runtime: &mut RuntimeMode) -> Result<Comma
     let mut result = result?;
     result.args["kind"] = serde_json::json!(kind);
     Ok(result)
-}
-
-pub(in crate::cli_impl) fn dispatch(
-    command: GraphCommands,
-    runtime: &mut RuntimeMode,
-) -> Result<CommandResult> {
-    handle(command, runtime)
 }

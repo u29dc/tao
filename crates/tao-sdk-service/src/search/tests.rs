@@ -617,3 +617,55 @@ fn lexical_rank_retains_density_order_without_overwhelming_title_evidence() {
         assert_eq!(result.total, 122);
     }
 }
+
+#[test]
+fn streaming_windows_match_full_sort_with_ties_repeated_paths_and_evictions() {
+    use std::cmp::Reverse;
+
+    // A dense file dominates the hit window, interleaved with sparse files.
+    // Reverse order forces replacements even when all weights tie.
+    let mut window = SurfaceWindow::default();
+    let mut reference = Vec::new();
+    for i in (0..1200).rev() {
+        let score = if i % 3 == 0 { 50 } else { i % 9 };
+        let row = SearchSegmentCandidate {
+            segment_id: format!("s{i:04}"),
+            normalized_path: format!("{}.md", if i % 3 == 0 { 0 } else { i % 167 }),
+            surface: "tasks".into(),
+            file_id: String::new(),
+            extension: "md".into(),
+            field: "task".into(),
+            record_id: None,
+            label: String::new(),
+            weight: score,
+            updated_at: String::new(),
+            rank_score: 0,
+        };
+        reference.push((
+            Reverse(score),
+            row.normalized_path.clone(),
+            row.segment_id.clone(),
+        ));
+        window.insert(row, score);
+    }
+    reference.sort();
+    let mut paths = HashSet::new();
+    let mut ids = HashSet::new();
+    let expected = reference
+        .iter()
+        .take(100)
+        .chain(
+            reference
+                .iter()
+                .filter(|(_, path, _)| paths.insert(path))
+                .take(100),
+        )
+        .filter(|(_, _, id)| ids.insert(id))
+        .map(|(_, _, id)| id.clone())
+        .collect::<Vec<_>>();
+    let actual = window
+        .finish()
+        .map(|(_, row)| row.segment_id)
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}

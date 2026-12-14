@@ -107,7 +107,7 @@ pub(crate) fn tool_schemas(tool: &ToolDefinition) -> Value {
         .iter()
         .map(|name| ((*name).to_string(), output_field(tool.name, name)))
         .collect();
-    let mut input = json!({"$schema":"https://json-schema.org/draft/2020-12/schema","$id":format!("tao://schemas/cli/{}/input/v1",tool.name),"type":"object","properties":properties,"required":required,"additionalProperties":false});
+    let mut input = json!({"$schema":"https://json-schema.org/draft/2020-12/schema","$id":tool.input_schema,"type":"object","properties":properties,"required":required,"additionalProperties":false});
     if tool.name == "doc.read" {
         input["if"] = json!({"required":["offset"],"properties":{"offset":{"minimum":1}}});
         input["then"] = json!({"required":["revision"],"properties":{"revision":{"minLength":1}}});
@@ -116,7 +116,7 @@ pub(crate) fn tool_schemas(tool: &ToolDefinition) -> Value {
         input["if"] = json!({"required":["dry_run"],"properties":{"dry_run":{"const":true}}});
         input["then"] = json!({"properties":{"wait_content_ms":{"const":0}}});
     }
-    let output = json!({"$schema":"https://json-schema.org/draft/2020-12/schema","$id":format!("tao://schemas/cli/{}/output/v1",tool.name),"type":"object","required":["ok","meta"],"properties":{
+    let output = json!({"$schema":"https://json-schema.org/draft/2020-12/schema","$id":tool.output_schema,"type":"object","required":["ok","meta"],"properties":{
         "ok":{"type":"boolean"},
         "data":{"type":"object","properties":data_properties,"additionalProperties":true},
         "error":{"type":"object","required":["code","message","hint"],"properties":{"code":{"type":"string"},"message":{"type":"string"},"hint":{"type":["string","null"]},"details":{}},"additionalProperties":false},

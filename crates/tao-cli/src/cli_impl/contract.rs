@@ -45,6 +45,10 @@ pub(crate) struct JsonMeta {
     pub(crate) total: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) has_more: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) runtime: Option<JsonValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) continuation: Option<JsonValue>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -476,6 +480,8 @@ pub(crate) fn success_meta(tool: &str, elapsed: Duration, data: &JsonValue) -> J
         count,
         total,
         has_more: payload_has_more(data, count, total),
+        runtime: None,
+        continuation: None,
     }
 }
 
@@ -486,6 +492,8 @@ pub(crate) fn error_meta(tool: &str, elapsed: Duration) -> JsonMeta {
         count: None,
         total: None,
         has_more: None,
+        runtime: None,
+        continuation: None,
     }
 }
 
@@ -529,23 +537,66 @@ pub(crate) fn payload_has_more(
     Some(count < total)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn render_output(json: bool, result: &CommandResult) -> Result<String> {
-    render_output_with_elapsed(json, result, Duration::ZERO)
+// Attach metadata before encoding. A response can contain millions of bytes of
+// projected rows, so never parse the payload again to insert a few metadata fields.
+pub(crate) struct ResponseContext<'a> {
+    pub(crate) backend: &'static str,
+    pub(crate) cache: &'static str,
+    pub(crate) pending: bool,
+    pub(crate) request_id: &'a str,
+    pub(crate) continuation: Option<&'a PageContinuation>,
 }
 
-pub(crate) fn render_output_with_elapsed(
-    json: bool,
-    result: &CommandResult,
-    elapsed: Duration,
-) -> Result<String> {
+impl ResponseContext<'_> {
+    pub(crate) fn render(&self, result: &CommandResult, elapsed: Duration) -> Result<String> {
+        self.encode(
+            &result.args,
+            success_meta(&result.command, elapsed, &result.args),
+        )
+    }
+
+    pub(crate) fn encode<T: Serialize>(&self, data: T, mut meta: JsonMeta) -> Result<String> {
+        meta.runtime = Some(serde_json::json!({
+            "backend": self.backend,
+            "resultCache": self.cache,
+            "refreshPending": self.pending,
+            "requestId": self.request_id,
+            "protocolVersion": DAEMON_PROTOCOL_VERSION,
+            "buildId": env!("TAO_BUILD_ID"),
+        }));
+        meta.continuation = self.continuation.map(|page| serde_json::json!({
+            "token": page.token, "consistency": "generation_bound", "generation": page.generation,
+        }));
+        let mut envelope = JsonEnvelope::success(data, meta);
+        let output = render_envelope(&envelope, OutputFormat::Json)?;
+        // Preserve the direct-mode limit on the original envelope excluding
+        // transport metadata. Measure only the small metadata delta near the cap.
+        if self.backend == "direct" && output.len() as u64 > MAX_DAEMON_RESPONSE_BYTES {
+            let decorated = serde_json::to_vec(&envelope.meta)?.len();
+            envelope.meta.runtime = None;
+            envelope.meta.continuation = None;
+            let plain = serde_json::to_vec(&envelope.meta)?.len();
+            if (output.len() - decorated + plain) as u64 > MAX_DAEMON_RESPONSE_BYTES {
+                return Err(runtime_error(
+                    "response_too_large",
+                    "response exceeds 16 MiB; request a smaller window",
+                ));
+            }
+        }
+        Ok(output)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn render_output(json: bool, result: &CommandResult) -> Result<String> {
     if json {
-        render_output_with_format(OutputFormat::Json, result, elapsed)
+        render_output_with_format(OutputFormat::Json, result, Duration::ZERO)
     } else {
         Ok(result.summary.clone())
     }
 }
 
+#[cfg(test)]
 pub(crate) fn render_output_with_format(
     output_format: OutputFormat,
     result: &CommandResult,
@@ -553,7 +604,7 @@ pub(crate) fn render_output_with_format(
 ) -> Result<String> {
     render_envelope(
         &JsonEnvelope::success(
-            result.args.clone(),
+            &result.args,
             success_meta(&result.command, elapsed, &result.args),
         ),
         output_format,

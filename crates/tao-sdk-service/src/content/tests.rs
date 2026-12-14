@@ -1343,3 +1343,24 @@ fn content_publication_retries_writer_contention_and_obeys_deadline() {
     assert!(started.elapsed() >= Duration::from_millis(50));
     writer.execute_batch("ROLLBACK").unwrap();
 }
+
+#[test]
+fn completed_spools_do_not_require_writer_lock_for_collection() {
+    let (temporary, connection) = fixture();
+    let root = temporary.path();
+    let source = record(root, "done.pdf", &pdf(&[Page::Text("done")]));
+    publish(&connection, root, &source);
+    let name = ContentRepository::retained_spools(&connection)
+        .unwrap()
+        .remove(0);
+    assert!(ContentRepository::spool_in_use(&connection, &name).unwrap());
+    connection
+        .execute("UPDATE extraction_jobs SET state='done'", [])
+        .unwrap();
+    assert!(!ContentRepository::spool_in_use(&connection, &name).unwrap());
+    connection.execute_batch("PRAGMA query_only=ON").unwrap();
+    let spool = root.join(".tao/content-spool");
+    collect_spool_garbage(&connection, &spool).unwrap();
+    assert!(!spool.join(name).exists());
+    assert_eq!(ContentRepository::counts(&connection).unwrap().complete, 1);
+}

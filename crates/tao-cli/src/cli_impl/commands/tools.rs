@@ -33,7 +33,3 @@ pub(crate) fn handle(args: ToolsArgs) -> Result<CommandResult> {
         args,
     })
 }
-
-pub(in crate::cli_impl) fn dispatch(args: ToolsArgs) -> Result<CommandResult> {
-    handle(args)
-}

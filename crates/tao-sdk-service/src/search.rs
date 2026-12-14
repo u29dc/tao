@@ -408,35 +408,6 @@ fn search_indexed_corpus(
     include_pii: bool,
     candidates: &mut CandidateSet,
 ) -> Result<IndexedSearchResult, VaultSearchError> {
-    let rank_needle = needle.clone();
-    connection
-        .create_scalar_function(
-            "tao_search_rank",
-            6,
-            rusqlite::functions::FunctionFlags::SQLITE_UTF8
-                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-            move |context| {
-                let path = context.get::<String>(0)?;
-                let label = context.get::<String>(1)?;
-                let surface = context.get::<String>(2)?;
-                let field = context.get::<String>(3)?;
-                let weight = context.get::<i64>(4)?;
-                let rank = context.get::<i64>(5)?;
-                Ok(candidate_score(
-                    &path,
-                    &label,
-                    &surface,
-                    &field,
-                    weight,
-                    rank,
-                    &rank_needle,
-                ))
-            },
-        )
-        .map_err(|source| VaultSearchError::Sql {
-            operation: "register_search_ranker",
-            source,
-        })?;
     let surfaces = surfaces_for_kind(kind);
     let extension_filters = sorted_extensions(extensions);
     let query_limit = indexed_candidate_window(limit);
@@ -462,35 +433,26 @@ fn search_indexed_corpus(
     )
     .map_err(|source| VaultSearchError::SearchAliases { source })?;
 
-    let surface_windows = if surfaces.is_empty() {
-        vec!["docs", "files", "properties", "tasks", "graph", "bases"]
-    } else {
-        surfaces.iter().map(String::as_str).collect()
-    };
-    let mut segment_candidates = Vec::new();
-    let mut seen_segments = HashSet::new();
-    for surface in surface_windows {
-        let window = SearchSegmentQuery {
-            surfaces: vec![surface.to_string()],
-            limit: 100,
-            ..segment_query.clone()
-        };
-        for segment in SearchSegmentRepository::query_scored_candidates(connection, &window, false)
-            .map_err(|source| VaultSearchError::SearchSegments { source })?
-            .into_iter()
-            .chain(
-                SearchSegmentRepository::query_scored_candidates(connection, &window, true)
-                    .map_err(|source| VaultSearchError::SearchSegments { source })?,
-            )
-        {
-            if seen_segments.insert(segment.segment_id.clone()) {
-                segment_candidates.push(segment);
-            }
-        }
-    }
+    // The same file often contributes dozens of hits. Score its path once
+    // and reuse the keys for the exact (untruncated) path/alias union.
+    let mut paths = HashMap::new();
+    let mut windows = HashMap::new();
+    SearchSegmentRepository::visit_candidates(connection, &segment_query, |segment| {
+        let path_score = *paths
+            .entry(segment.normalized_path.clone())
+            .or_insert_with(|| text_match_score(&segment.normalized_path, needle).unwrap_or(0));
+        let score = indexed_segment_candidate_score(&segment, path_score, needle);
+        let window = windows
+            .entry(segment.surface.clone())
+            .or_insert_with(SurfaceWindow::default);
+        window.insert(segment, score);
+    })
+    .map_err(|source| VaultSearchError::SearchSegments { source })?;
+    let segment_candidates = ["docs", "files", "properties", "tasks", "graph", "bases"]
+        .into_iter()
+        .filter_map(|surface| windows.remove(surface))
+        .flat_map(SurfaceWindow::finish);
 
-    let mut total = SearchSegmentRepository::count_distinct_paths(connection, &segment_query)
-        .map_err(|source| VaultSearchError::SearchSegments { source })?;
     let alias_paths = SearchAliasRepository::distinct_paths(
         connection,
         &needle.normalized,
@@ -501,19 +463,11 @@ fn search_indexed_corpus(
         &extension_filters,
     )
     .map_err(|source| VaultSearchError::SearchAliases { source })?;
-    if !alias_paths.is_empty() {
-        let alias_overlap = SearchSegmentRepository::count_matching_paths_subset(
-            connection,
-            &segment_query,
-            &alias_paths,
-        )
-        .map_err(|source| VaultSearchError::SearchSegments { source })?;
-        total = total.saturating_add(
-            u64::try_from(alias_paths.len())
-                .unwrap_or(u64::MAX)
-                .saturating_sub(alias_overlap),
-        );
-    }
+    let total = (paths.len()
+        + alias_paths
+            .iter()
+            .filter(|path| !paths.contains_key(*path))
+            .count()) as u64;
 
     for alias in alias_matches {
         if !path_allowed(
@@ -536,7 +490,7 @@ fn search_indexed_corpus(
 
     let mut pending_segments = HashMap::<String, PendingSegmentMatch>::new();
 
-    for segment in segment_candidates {
+    for (score, segment) in segment_candidates {
         if !path_allowed(
             &segment.normalized_path,
             scope,
@@ -549,7 +503,6 @@ fn search_indexed_corpus(
             continue;
         };
         let matched_in = matched_in_for_segment_candidate(&segment, needle);
-        let score = indexed_segment_candidate_score(&segment, needle);
         candidates.add(
             &segment.normalized_path,
             surface_kind,
@@ -1379,33 +1332,61 @@ fn segment_payload(segment: &SearchSegmentMatch) -> Result<JsonValue, VaultSearc
     Ok(value)
 }
 
-fn indexed_segment_candidate_score(segment: &SearchSegmentCandidate, needle: &SearchNeedle) -> i64 {
-    candidate_score(
-        &segment.normalized_path,
-        &segment.label,
-        &segment.surface,
-        &segment.field,
-        segment.weight,
-        segment.rank_score,
-        needle,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn candidate_score(
-    path: &str,
-    label: &str,
-    surface: &str,
-    field: &str,
-    weight: i64,
-    rank: i64,
+fn indexed_segment_candidate_score(
+    segment: &SearchSegmentCandidate,
+    path_score: i64,
     needle: &SearchNeedle,
 ) -> i64 {
-    let mut score = weight + field_score(field) + text_match_score(path, needle).unwrap_or(0);
-    if matches!(surface, "docs" | "files") || (surface == "bases" && field == "base") {
-        score += text_match_score(label, needle).unwrap_or(0);
+    let mut score = segment.weight + field_score(&segment.field) + path_score;
+    if segment_label_is_title(segment) {
+        score += text_match_score(&segment.label, needle).unwrap_or(0);
     }
-    score * SEARCH_SCORE_SCALE + lexical_score(rank)
+    score * SEARCH_SCORE_SCALE + lexical_score(segment.rank_score)
+}
+
+/// Keep both the best hits and the best distinct files for each surface.
+/// SQL's previous ROW_NUMBER windows sorted every match twice per surface.
+#[derive(Default)]
+struct SurfaceWindow {
+    hits: Vec<(i64, SearchSegmentCandidate)>,
+    files: Vec<(i64, SearchSegmentCandidate)>,
+}
+
+impl SurfaceWindow {
+    fn insert(&mut self, segment: SearchSegmentCandidate, score: i64) {
+        const LIMIT: usize = 100;
+        for (rows, distinct) in [(&mut self.hits, false), (&mut self.files, true)] {
+            let at = rows.partition_point(|(other, row)| {
+                *other > score
+                    || (*other == score
+                        && (&row.normalized_path, &row.segment_id)
+                            < (&segment.normalized_path, &segment.segment_id))
+            });
+            if at >= LIMIT {
+                continue;
+            }
+            if distinct
+                && let Some(index) = rows
+                    .iter()
+                    .position(|(_, row)| row.normalized_path == segment.normalized_path)
+            {
+                if index < at {
+                    continue;
+                }
+                rows.remove(index);
+            }
+            rows.insert(at, (score, segment.clone()));
+            rows.truncate(LIMIT);
+        }
+    }
+
+    fn finish(self) -> impl Iterator<Item = (i64, SearchSegmentCandidate)> {
+        let mut seen = HashSet::new();
+        self.hits
+            .into_iter()
+            .chain(self.files)
+            .filter(move |(_, row)| seen.insert(row.segment_id.clone()))
+    }
 }
 
 // Fixed-point scores retain lexical ordering without allowing corpus-dependent

@@ -472,15 +472,12 @@ pub(crate) fn handle(args: QueryArgs, runtime: &mut RuntimeMode) -> Result<Comma
                     Ok((total, outgoing_total, backlinks_total, edges))
                 })?;
             let items = edges
-                .iter()
+                .into_iter()
                 .map(|edge| {
-                    let mut value = link_edge_to_json(edge.clone());
+                    let outgoing = edge.source_path == normalized_path;
+                    let mut value = link_edge_to_json(edge);
                     value["direction"] =
-                        serde_json::json!(if edge.source_path == normalized_path {
-                            "outgoing"
-                        } else {
-                            "backlinks"
-                        });
+                        serde_json::json!(if outgoing { "outgoing" } else { "backlinks" });
                     value
                 })
                 .collect::<Vec<_>>();
@@ -510,7 +507,7 @@ pub(crate) fn handle(args: QueryArgs, runtime: &mut RuntimeMode) -> Result<Comma
                 }),
             }
         } else {
-            handle_graph(
+            super::graph::handle(
                 GraphCommands::Audit(GraphAuditArgs {
                     kind: "unresolved".into(),
                     scope: None,
@@ -532,7 +529,7 @@ pub(crate) fn handle(args: QueryArgs, runtime: &mut RuntimeMode) -> Result<Comma
     }
 
     if from.eq_ignore_ascii_case("task") {
-        let task_result = handle_task(
+        let task_result = super::task::handle(
             TaskCommands::List(TaskListArgs {
                 vault_root: args.vault_root.clone(),
                 db_path: args.db_path.clone(),
@@ -546,50 +543,25 @@ pub(crate) fn handle(args: QueryArgs, runtime: &mut RuntimeMode) -> Result<Comma
         return Ok(finish_window_query(task_result, &args));
     }
 
-    if from.eq_ignore_ascii_case("meta:tags") {
-        let result = handle_meta(
-            MetaCommands::Tags(GraphWindowArgs {
-                vault_root: args.vault_root.clone(),
-                db_path: args.db_path.clone(),
-                limit: args.limit,
-                offset: args.offset,
-            }),
-            runtime,
-        )?;
-        return Ok(finish_window_query(result, &args));
-    }
-
-    if from.eq_ignore_ascii_case("meta:aliases") {
-        let result = handle_meta(
-            MetaCommands::Aliases(GraphWindowArgs {
-                vault_root: args.vault_root.clone(),
-                db_path: args.db_path.clone(),
-                limit: args.limit,
-                offset: args.offset,
-            }),
-            runtime,
-        )?;
-        return Ok(finish_window_query(result, &args));
-    }
-
-    if from.eq_ignore_ascii_case("meta:properties") {
-        let result = handle_meta(
-            MetaCommands::Properties(GraphWindowArgs {
-                vault_root: args.vault_root.clone(),
-                db_path: args.db_path.clone(),
-                limit: args.limit,
-                offset: args.offset,
-            }),
-            runtime,
-        )?;
-        return Ok(finish_window_query(result, &args));
-    }
-
-    Err(CliContractError::invalid_argument(format!(
-        "unsupported query scope '{}'; supported scopes: docs, graph, task, meta:tags, meta:aliases, meta:properties, base:<id-or-path>",
-        from
-    ))
-    .into())
+    let window = GraphWindowArgs {
+        vault_root: args.vault_root.clone(),
+        db_path: args.db_path.clone(),
+        limit: args.limit,
+        offset: args.offset,
+    };
+    let command = match from.to_ascii_lowercase().as_str() {
+        "meta:tags" => MetaCommands::Tags(window),
+        "meta:aliases" => MetaCommands::Aliases(window),
+        "meta:properties" => MetaCommands::Properties(window),
+        _ => {
+            return Err(CliContractError::invalid_argument(format!(
+                "unsupported query scope '{from}'"
+            ))
+            .into());
+        }
+    };
+    let result = super::meta::handle(command, runtime)?;
+    Ok(finish_window_query(result, &args))
 }
 
 fn finish_window_query(mut result: CommandResult, args: &QueryArgs) -> CommandResult {
@@ -623,11 +595,4 @@ fn query_planning_error(context: &'static str, source: impl std::fmt::Display) -
     } else {
         CliContractError::invalid_argument(message).into()
     }
-}
-
-pub(in crate::cli_impl) fn dispatch(
-    args: QueryArgs,
-    runtime: &mut RuntimeMode,
-) -> Result<CommandResult> {
-    handle(args, runtime)
 }

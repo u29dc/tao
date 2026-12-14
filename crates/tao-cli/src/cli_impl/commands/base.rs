@@ -165,10 +165,3 @@ pub(crate) fn handle(command: BaseCommands, runtime: &mut RuntimeMode) -> Result
         }
     }
 }
-
-pub(in crate::cli_impl) fn dispatch(
-    command: BaseCommands,
-    runtime: &mut RuntimeMode,
-) -> Result<CommandResult> {
-    handle(command, runtime)
-}

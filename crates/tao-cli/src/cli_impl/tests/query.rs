@@ -17,22 +17,7 @@ fn query_docs_select_projects_requested_columns_only() {
         )
         .expect("write beta");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let cli = Cli::parse_from([
             "tao",
@@ -96,22 +81,7 @@ fn query_docs_where_uses_unselected_title_field() {
         )
         .expect("write beta");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let cli = Cli::parse_from([
             "tao",
@@ -207,22 +177,7 @@ fn query_docs_sort_uses_unselected_title_field() {
         fs::write(vault_root.join("notes/a/zeta.md"), "# Zeta\nproject").expect("write zeta");
         fs::write(vault_root.join("notes/z/alpha.md"), "# Alpha\nproject").expect("write alpha");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let cli = Cli::parse_from([
             "tao",
@@ -289,22 +244,7 @@ fn query_docs_where_and_sort_are_applied_deterministically() {
         )
         .expect("write gamma");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let cli = Cli::parse_from([
             "tao",
@@ -374,22 +314,7 @@ fn query_docs_where_and_sort_use_internal_fields_when_select_omits_them() {
         )
         .expect("write gamma");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let cli = Cli::parse_from([
             "tao",
@@ -459,22 +384,7 @@ fn query_docs_where_scans_full_match_set_before_post_filtering() {
             .expect("write note");
         }
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let cli = Cli::parse_from([
             "tao",
@@ -531,22 +441,7 @@ fn query_docs_sort_scans_full_match_set_before_pagination() {
             .expect("write note");
         }
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let cli = Cli::parse_from([
             "tao",
@@ -608,22 +503,7 @@ fn query_docs_explain_returns_plan_without_rows_when_not_executing() {
         fs::create_dir_all(vault_root.join("notes")).expect("create notes");
         fs::write(vault_root.join("notes/a.md"), "# Alpha\nproject").expect("write note");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let cli = Cli::parse_from([
             "tao",
@@ -706,22 +586,7 @@ priority: 2
         )
         .expect("write c");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let cli = Cli::parse_from([
             "tao",
@@ -870,22 +735,7 @@ views:
             .expect("write project note");
         }
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let cli = Cli::parse_from([
             "tao",
@@ -999,22 +849,7 @@ links fixture
         .expect("write source");
         fs::write(vault_root.join("notes/links/target.md"), "# Target\n").expect("write target");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let cases = vec![
             (
@@ -1109,22 +944,7 @@ fn query_graph_path_returns_outgoing_and_backlinks_panels() {
         fs::write(vault_root.join("notes/b.md"), "# B\n[[c]]\n").expect("write b");
         fs::write(vault_root.join("notes/c.md"), "# C\n[[b]]\n").expect("write c");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let cli = Cli::parse_from([
             "tao",
@@ -1180,22 +1000,7 @@ fn json_stream_docs_query_uses_streaming_envelope() {
         )
         .expect("write alpha");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let cli = Cli::parse_from([
             "tao",

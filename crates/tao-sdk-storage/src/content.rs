@@ -360,6 +360,20 @@ impl ContentRepository {
     pub fn retired_spools(connection: &Connection) -> rusqlite::Result<Vec<String>> {
         connection.prepare("SELECT spool_name FROM extraction_jobs WHERE state IN ('done','failed','superseded')")?.query_map([],|row|row.get(0))?.collect()
     }
+    pub fn superseded_spools(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+        connection
+            .prepare("SELECT DISTINCT spool_name FROM extraction_jobs WHERE state='superseded'")?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    }
+
+    pub fn spool_in_use(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
+        connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM extraction_jobs WHERE spool_name=?1 AND state IN ('queued','retry','running'))",
+            [name], |row| row.get(0),
+        )
+    }
+
     /// Keep superseded source names until their capture has actually been reclaimed.
     pub fn prune_superseded_spool(
         connection: &Connection,

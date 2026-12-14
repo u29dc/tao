@@ -42,42 +42,6 @@ pub(crate) fn link_edge_to_json(edge: tao_sdk_service::LinkGraphEdge) -> JsonVal
     })
 }
 
-pub(crate) fn handle_meta_token_aggregate(
-    args: GraphWindowArgs,
-    property_key: &str,
-    command: &str,
-    runtime: &mut RuntimeMode,
-) -> Result<CommandResult> {
-    use tao_sdk_service::{
-        MetadataAggregationKind, MetadataAggregationRequest, MetadataAggregationService,
-    };
-    let kind = match property_key {
-        "tags" => MetadataAggregationKind::Tags,
-        "aliases" => MetadataAggregationKind::Aliases,
-        _ => return Err(anyhow!("unsupported metadata token key '{property_key}'")),
-    };
-    let request = MetadataAggregationRequest::new(kind, args.limit, args.offset)?;
-    let resolved = args.resolve()?;
-    let page = with_connection(runtime, &resolved, |connection| {
-        Ok(MetadataAggregationService.aggregate(connection, request)?)
-    })?;
-    let items = page
-        .items
-        .into_iter()
-        .map(|item| serde_json::json!({ "token": item.value, "total": item.total }))
-        .collect::<Vec<_>>();
-    Ok(CommandResult {
-        command: command.to_string(),
-        summary: format!("{command} completed"),
-        args: serde_json::json!({
-            "total": page.total,
-            "limit": page.limit,
-            "offset": page.offset,
-            "items": items,
-        }),
-    })
-}
-
 pub(crate) fn normalize_relative_note_path_arg(path: &str, flag: &str) -> Result<String> {
     let normalized = path.trim().trim_matches('/').replace('\\', "/");
     validate_relative_vault_path(&normalized)

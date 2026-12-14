@@ -217,13 +217,23 @@ fn execute_direct_cli(
         cli.toon,
         cli.json_stream,
     )?;
-    let output = if let Some(output) =
-        maybe_render_streaming_output_for_command(&cli.command, cli.json_stream, &mut runtime)?
-    {
+    let response = ResponseContext {
+        backend: "direct",
+        cache: "bypass",
+        pending: false,
+        request_id: &new_request_id(),
+        continuation: continuation.as_ref(),
+    };
+    let output = if let Some(output) = maybe_render_streaming_output_for_command(
+        &cli.command,
+        cli.json_stream,
+        &mut runtime,
+        &response,
+    )? {
         output
     } else {
         let result = dispatch_with_runtime(cli.command.clone(), &mut runtime)?;
-        render_output_with_format(OutputFormat::Json, &result, started_at.elapsed())?
+        response.render(&result, started_at.elapsed())?
     };
     if !matches!(
         &cli.command,
@@ -239,14 +249,6 @@ fn execute_direct_cli(
     ) {
         check_request_deadline()?;
     }
-    if output.len() as u64 > MAX_DAEMON_RESPONSE_BYTES {
-        return Err(runtime_error(
-            "response_too_large",
-            "response exceeds 16 MiB; request a smaller window",
-        ));
-    }
-    let output = decorate_runtime_output(output, "direct", "bypass", false, &new_request_id())?;
-    let output = decorate_continuation(output, continuation.as_ref())?;
     match output_format {
         OutputFormat::Json => Ok(output),
         OutputFormat::Toon => Ok(toon_format::encode_default(&serde_json::from_str::<
@@ -258,13 +260,25 @@ fn execute_direct_cli(
 #[cfg(test)]
 fn maybe_render_streaming_output(cli: &Cli) -> Result<Option<String>> {
     let mut runtime = RuntimeMode::OneShot;
-    maybe_render_streaming_output_for_command(&cli.command, cli.json_stream, &mut runtime)
+    maybe_render_streaming_output_for_command(
+        &cli.command,
+        cli.json_stream,
+        &mut runtime,
+        &ResponseContext {
+            backend: "direct",
+            cache: "bypass",
+            pending: false,
+            request_id: "test",
+            continuation: None,
+        },
+    )
 }
 
 fn maybe_render_streaming_output_for_command(
     command: &Commands,
     json_stream: bool,
     runtime: &mut RuntimeMode,
+    response: &ResponseContext<'_>,
 ) -> Result<Option<String>> {
     if !json_stream {
         return Ok(None);
@@ -301,12 +315,23 @@ fn maybe_render_streaming_output_for_command(
         )?)
     })
     .map_err(|source| anyhow!("query docs failed: {source}"))?;
-    let rendered = serde_json::to_string(&QueryDocsStreamingEnvelope {
-        page: &page,
-        columns: &columns,
+    let count = page.items.len() as u64;
+    let meta = JsonMeta {
+        tool: "query.run".into(),
         elapsed: started_at.elapsed().as_millis(),
-    })
-    .context("serialize streamed docs query envelope")?;
+        count: Some(count),
+        total: Some(page.total),
+        has_more: Some(page.offset.saturating_add(count) < page.total),
+        runtime: None,
+        continuation: None,
+    };
+    let rendered = response.encode(
+        QueryDocsStreamingData {
+            page: &page,
+            columns: &columns,
+        },
+        meta,
+    )?;
     Ok(Some(rendered))
 }
 
@@ -318,31 +343,19 @@ fn dispatch(command: Commands) -> Result<CommandResult> {
 
 fn dispatch_with_runtime(command: Commands, runtime: &mut RuntimeMode) -> Result<CommandResult> {
     match command {
-        Commands::Tools(args) => commands::tools::dispatch(args),
-        Commands::Health(args) => commands::health::dispatch(args, runtime),
-        Commands::Config { command } => commands::config::dispatch(command),
-        Commands::Doc { command } => commands::doc::dispatch(command, runtime),
-        Commands::Base { command } => commands::base::dispatch(command, runtime),
-        Commands::Graph { command } => commands::graph::dispatch(command, runtime),
-        Commands::Meta { command } => commands::meta::dispatch(command, runtime),
-        Commands::Task { command } => commands::task::dispatch(command, runtime),
-        Commands::Validate(args) => commands::validate::dispatch(args, runtime),
-        Commands::Search(args) => commands::search::dispatch(args, runtime),
-        Commands::Query(args) => commands::query::dispatch(args, runtime),
-        Commands::Vault { command } => commands::vault::dispatch(command, runtime),
+        Commands::Tools(args) => commands::tools::handle(args),
+        Commands::Health(args) => commands::health::handle(args, runtime),
+        Commands::Config { command } => commands::config::handle(command),
+        Commands::Doc { command } => commands::doc::handle(command, runtime),
+        Commands::Base { command } => commands::base::handle(command, runtime),
+        Commands::Graph { command } => commands::graph::handle(command, runtime),
+        Commands::Meta { command } => commands::meta::handle(command, runtime),
+        Commands::Task { command } => commands::task::handle(command, runtime),
+        Commands::Validate(args) => commands::validate::handle(args, runtime),
+        Commands::Search(args) => commands::search::handle(args, runtime),
+        Commands::Query(args) => commands::query::handle(args, runtime),
+        Commands::Vault { command } => commands::vault::handle(command, runtime),
     }
-}
-
-fn handle_graph(command: GraphCommands, runtime: &mut RuntimeMode) -> Result<CommandResult> {
-    commands::graph::handle(command, runtime)
-}
-
-fn handle_meta(command: MetaCommands, runtime: &mut RuntimeMode) -> Result<CommandResult> {
-    commands::meta::handle(command, runtime)
-}
-
-fn handle_task(command: TaskCommands, runtime: &mut RuntimeMode) -> Result<CommandResult> {
-    commands::task::handle(command, runtime)
 }
 
 #[cfg(test)]

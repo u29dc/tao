@@ -65,7 +65,3 @@ pub(crate) fn handle(command: ConfigCommands) -> Result<CommandResult> {
         }
     }
 }
-
-pub(in crate::cli_impl) fn dispatch(command: ConfigCommands) -> Result<CommandResult> {
-    handle(command)
-}

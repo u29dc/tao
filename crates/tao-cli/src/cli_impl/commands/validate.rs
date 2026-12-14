@@ -258,10 +258,3 @@ fn diagnostic(
     }
     JsonValue::Object(object)
 }
-
-pub(in crate::cli_impl) fn dispatch(
-    args: ValidateArgs,
-    runtime: &mut RuntimeMode,
-) -> Result<CommandResult> {
-    handle(args, runtime)
-}

@@ -642,21 +642,16 @@ fn execute_registered(
         &payload.command,
         payload.json_stream,
         &mut snapshot,
+        &ResponseContext {
+            backend: "daemon",
+            cache: "bypass",
+            pending: refresh_pending,
+            request_id: &payload.request_id,
+            continuation: continuation.as_ref(),
+        },
     )? {
         check_request_deadline()?;
-        return Ok(DaemonResponse::success(
-            Some(decorate_continuation(
-                decorate_runtime_output(
-                    output,
-                    "daemon",
-                    "bypass",
-                    refresh_pending,
-                    &payload.request_id,
-                )?,
-                continuation.as_ref(),
-            )?),
-            None,
-        ));
+        return Ok(DaemonResponse::success(Some(output), None));
     }
     let result = dispatch_with_runtime(payload.command.clone(), &mut snapshot)?;
     drop(snapshot);
@@ -694,19 +689,20 @@ fn execute_registered(
 fn response_for_result(
     result: CommandResult,
     started: Instant,
-    cache: &str,
+    cache: &'static str,
     pending: bool,
     request_id: &str,
     continuation: Option<&PageContinuation>,
 ) -> Result<DaemonResponse> {
-    let output = render_output_with_elapsed(true, &result, started.elapsed())?;
-    Ok(DaemonResponse::success(
-        Some(decorate_continuation(
-            decorate_runtime_output(output, "daemon", cache, pending, request_id)?,
-            continuation,
-        )?),
-        None,
-    ))
+    let response = ResponseContext {
+        backend: "daemon",
+        cache,
+        pending,
+        request_id,
+        continuation,
+    };
+    let output = response.render(&result, started.elapsed())?;
+    Ok(DaemonResponse::success(Some(output), None))
 }
 
 fn evict_idle_runtimes(runtime: &mut RuntimeMode) {

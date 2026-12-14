@@ -215,6 +215,65 @@ views:
     }
 
     #[test]
+    fn obsidian_groups_preserve_members_and_sort_within_each_group() {
+        for (property, direction, expected) in [
+            ("note.team", "DESC", BaseSortDirection::Desc),
+            ("team", "ASC", BaseSortDirection::Asc),
+        ] {
+            let input = format!(
+                "views:
+ - name: People
+   groupBy: {{property: {property}, direction: {direction}}}
+   order: [file.name]
+   sort: [{{property: file.name, direction: ASC}}]"
+            );
+            let document = parse_base_document(&input).expect("parse groupBy");
+            let registry = BaseViewRegistry::from_document(&document).expect("valid groupBy");
+            let plan = BaseTableQueryPlanner
+                .compile(
+                    &registry,
+                    &TableQueryPlanRequest {
+                        view_name: "People".into(),
+                        page: 1,
+                        page_size: 10,
+                    },
+                )
+                .expect("compile groupBy");
+            assert!(plan.group_by.is_empty());
+            assert_eq!(plan.required_property_keys, ["team"]);
+            assert_eq!(plan.sorts.len(), 2);
+            assert_eq!(plan.sorts[0].key, "team");
+            assert_eq!(plan.sorts[0].direction, expected);
+            assert_eq!(plan.sorts[1].key, "title");
+            assert_eq!(plan.sorts[1].direction, BaseSortDirection::Asc);
+        }
+    }
+
+    #[test]
+    fn obsidian_groups_reject_invalid_or_conflicting_configuration() {
+        for group in [
+            "team",
+            "{property: team}",
+            "{direction: DESC}",
+            "{property: '', direction: ASC}",
+            "{property: team, direction: sideways}",
+            "{property: team, direction: 1}",
+            "{property: team, direction: ASC, unknown: true}",
+            "{property: formula.label, direction: ASC}",
+            "{property: team, direction: ASC}\n   group_by: [team]",
+            "{property: team, direction: ASC}\n   aggregates: [{op: count, alias: total}]",
+        ] {
+            let input = format!("views:\n - name: People\n   order: [team]\n   groupBy: {group}");
+            assert!(
+                validate_base_yaml(&input)
+                    .iter()
+                    .any(|d| d.severity == BaseDiagnosticSeverity::Error),
+                "{group}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_base_document_parses_grouping_relation_rollup_fields() {
         let document = parse_base_document(
             r#"

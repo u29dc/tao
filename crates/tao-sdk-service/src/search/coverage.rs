@@ -24,7 +24,12 @@ pub(super) fn search_content_coverage(
     }
     if !extensions.is_empty() {
         let extensions = sorted_extensions(extensions);
-        clauses.push(format!("EXISTS(SELECT 1 FROM search_segments inventory WHERE inventory.file_id=f.file_id AND inventory.surface='files' AND inventory.extension IN ({}))",vec!["?"; extensions.len()].join(",")));
+        // Materialize eligible file IDs once. A correlated EXISTS can rescan every
+        // inventory row per file when SQLite chooses the surface index.
+        clauses.push(format!(
+            "f.file_id IN (SELECT file_id FROM search_segments WHERE surface='files' AND extension IN ({}))",
+            vec!["?"; extensions.len()].join(",")
+        ));
         parameters.extend(extensions.into_iter().map(Value::Text));
     }
     let sql = format!(

@@ -43,6 +43,7 @@ Base YAML -> parser -> typed document -> validation -> registry/planner -> servi
 - `exists` distinguishes an absent property from an explicit null. `is_empty` matches absence, null, an empty string, or an empty collection. Whitespace, `0`, and `false` are not empty.
 - Property keys are case-sensitive. File aliases such as `file.name` retain their existing canonical column names; use `note.title`, `note.path`, etc. to read frontmatter fields that collide with file metadata.
 - Root Obsidian filters currently support an `and` sequence of supported expressions. Unsupported logical structures, formulas, execution-affecting fields, invalid operands, and invalid aggregate/rollup references are reported rather than ignored.
+- Obsidian table `groupBy: {property: team, direction: ASC}` preserves individual files in contiguous groups. Flat results sort by the group property before the view’s other sorts. Use ASC or DESC. This display grouping cannot be combined with Tao aggregate `group_by` or `aggregates`.
 - Filters run before grouping. Grouped sorts refer to grouping keys or aggregate aliases; aggregate filters are not supported. Count counts rows and accepts no source key. Integer-only sums remain integers and fail explicitly when outside the supported JSON number range.
 
 ## Execution

@@ -120,6 +120,67 @@ pub struct SearchSegmentQuery {
     pub limit: u32,
 }
 
+impl SearchSegmentQuery {
+    fn filters(&self) -> (Vec<String>, Vec<Value>) {
+        let mut clauses = vec!["search_segments_fts MATCH ?".to_string()];
+        let mut params = vec![Value::Text(self.fts_query.clone())];
+
+        if !self.surfaces.is_empty() {
+            clauses.push(format!(
+                "s.surface IN ({})",
+                vec!["?"; self.surfaces.len()].join(", ")
+            ));
+            params.extend(self.surfaces.iter().cloned().map(Value::Text));
+        }
+
+        if let Some(scope) = self.scope.as_ref().filter(|scope| !scope.is_empty()) {
+            let column = if self.scope_case_insensitive {
+                "s.normalized_path_lc"
+            } else {
+                "s.normalized_path"
+            };
+            clauses.push(format!("({column} = ? OR instr({column}, ?) = 1)"));
+            params.push(Value::Text(scope.clone()));
+            params.push(Value::Text(format!("{scope}/")));
+        }
+
+        if !self.extensions.is_empty() {
+            clauses.push(format!(
+                "s.extension IN ({})",
+                vec!["?"; self.extensions.len()].join(", ")
+            ));
+            params.extend(self.extensions.iter().cloned().map(Value::Text));
+        }
+
+        (clauses, params)
+    }
+
+    fn candidate_sql(&self) -> (String, Vec<Value>) {
+        let (clauses, params) = self.filters();
+        let sql = format!(
+            r#"
+SELECT
+  s.segment_id,
+  s.surface,
+  s.file_id,
+  s.normalized_path,
+  s.extension,
+  s.field,
+  s.record_id,
+  s.label,
+  s.weight,
+  s.updated_at,
+  CAST((0 - bm25(search_segments_fts, 5.0, 6.0, 7.0, 0.8, 3.0, 2.0, 1.5, 2.5)) * {SEARCH_RANK_SCALE} AS INTEGER) AS rank_score
+FROM search_segments_fts
+JOIN search_segments s ON s.rowid = search_segments_fts.rowid
+WHERE {}
+"#,
+            clauses.join(" AND ")
+        );
+        (sql, params)
+    }
+}
+
 /// Repository operations over unified search segment tables.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SearchSegmentRepository;
@@ -323,6 +384,29 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?
         Ok(hydrated)
     }
 
+    /// Stream every matching segment once, before ranking and truncation.
+    /// The caller retains only the windows it needs, without loading payloads.
+    pub fn visit_candidates(
+        connection: &Connection,
+        query: &SearchSegmentQuery,
+        mut visit: impl FnMut(SearchSegmentCandidate),
+    ) -> Result<(), SearchSegmentRepositoryError> {
+        let (sql, params) = query.candidate_sql();
+        let mut scan = || -> rusqlite::Result<()> {
+            let mut statement = connection.prepare(&sql)?;
+            let rows =
+                statement.query_map(params_from_iter(params.iter()), row_to_segment_candidate)?;
+            for row in rows {
+                visit(row?);
+            }
+            Ok(())
+        };
+        scan().map_err(|source| SearchSegmentRepositoryError::Sql {
+            operation: "visit_candidates",
+            source,
+        })
+    }
+
     /// Query indexed search segments through FTS5 without hydrating payload JSON.
     pub fn query_candidates(
         connection: &Connection,
@@ -355,53 +439,11 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?
         distinct: bool,
         scored: bool,
     ) -> Result<Vec<SearchSegmentCandidate>, SearchSegmentRepositoryError> {
-        let mut clauses = vec!["search_segments_fts MATCH ?".to_string()];
-        let mut params = vec![Value::Text(query.fts_query.clone())];
-
-        if !query.surfaces.is_empty() {
-            clauses.push(format!(
-                "s.surface IN ({})",
-                vec!["?"; query.surfaces.len()].join(", ")
-            ));
-            params.extend(query.surfaces.iter().cloned().map(Value::Text));
-        }
-
-        if let Some(scope) = query.scope.as_ref().filter(|scope| !scope.is_empty()) {
-            let column = if query.scope_case_insensitive {
-                "s.normalized_path_lc"
-            } else {
-                "s.normalized_path"
-            };
-            clauses.push(format!("({column} = ? OR instr({column}, ?) = 1)"));
-            params.push(Value::Text(scope.clone()));
-            params.push(Value::Text(format!("{scope}/")));
-        }
-
-        if !query.extensions.is_empty() {
-            clauses.push(format!(
-                "s.extension IN ({})",
-                vec!["?"; query.extensions.len()].join(", ")
-            ));
-            params.extend(query.extensions.iter().cloned().map(Value::Text));
-        }
+        let (matches, mut params) = query.candidate_sql();
 
         let sql = format!(
             r#"
-WITH matches AS MATERIALIZED (SELECT
-  s.segment_id,
-  s.surface,
-  s.file_id,
-  s.normalized_path,
-  s.extension,
-  s.field,
-  s.record_id,
-  s.label,
-  s.weight,
-  s.updated_at,
-  CAST((0 - bm25(search_segments_fts, 5.0, 6.0, 7.0, 0.8, 3.0, 2.0, 1.5, 2.5)) * {SEARCH_RANK_SCALE} AS INTEGER) AS rank_score
-FROM search_segments_fts
-JOIN search_segments s ON s.rowid = search_segments_fts.rowid
-WHERE {}), scored AS MATERIALIZED (
+WITH matches AS MATERIALIZED ({matches}), scored AS MATERIALIZED (
  SELECT *, {} AS final_score FROM matches
 ), ranked AS (
  SELECT *, ROW_NUMBER() OVER (PARTITION BY normalized_path ORDER BY final_score DESC, segment_id ASC) AS file_rank FROM scored
@@ -411,7 +453,6 @@ SELECT * FROM ranked
 ORDER BY final_score DESC, normalized_path ASC, segment_id ASC
 LIMIT ?
 "#,
-            clauses.join(" AND "),
             if scored {
                 "tao_search_rank(normalized_path,CASE WHEN surface IN ('docs','files') OR (surface='bases' AND field='base') THEN label ELSE '' END,surface,field,weight,rank_score)"
             } else {
@@ -560,34 +601,7 @@ LIMIT ?1 OFFSET ?2
         connection: &Connection,
         query: &SearchSegmentQuery,
     ) -> Result<u64, SearchSegmentRepositoryError> {
-        let mut clauses = vec!["search_segments_fts MATCH ?".to_string()];
-        let mut params = vec![Value::Text(query.fts_query.clone())];
-
-        if !query.surfaces.is_empty() {
-            clauses.push(format!(
-                "s.surface IN ({})",
-                vec!["?"; query.surfaces.len()].join(", ")
-            ));
-            params.extend(query.surfaces.iter().cloned().map(Value::Text));
-        }
-        if let Some(scope) = query.scope.as_ref().filter(|scope| !scope.is_empty()) {
-            let column = if query.scope_case_insensitive {
-                "s.normalized_path_lc"
-            } else {
-                "s.normalized_path"
-            };
-            clauses.push(format!("({column} = ? OR instr({column}, ?) = 1)"));
-            params.push(Value::Text(scope.clone()));
-            params.push(Value::Text(format!("{scope}/")));
-        }
-        if !query.extensions.is_empty() {
-            clauses.push(format!(
-                "s.extension IN ({})",
-                vec!["?"; query.extensions.len()].join(", ")
-            ));
-            params.extend(query.extensions.iter().cloned().map(Value::Text));
-        }
-
+        let (clauses, params) = query.filters();
         let sql = format!(
             r#"
 SELECT COUNT(DISTINCT s.normalized_path)
@@ -610,34 +624,7 @@ WHERE {}
         connection: &Connection,
         query: &SearchSegmentQuery,
     ) -> Result<Vec<String>, SearchSegmentRepositoryError> {
-        let mut clauses = vec!["search_segments_fts MATCH ?".to_string()];
-        let mut params = vec![Value::Text(query.fts_query.clone())];
-
-        if !query.surfaces.is_empty() {
-            clauses.push(format!(
-                "s.surface IN ({})",
-                vec!["?"; query.surfaces.len()].join(", ")
-            ));
-            params.extend(query.surfaces.iter().cloned().map(Value::Text));
-        }
-        if let Some(scope) = query.scope.as_ref().filter(|scope| !scope.is_empty()) {
-            let column = if query.scope_case_insensitive {
-                "s.normalized_path_lc"
-            } else {
-                "s.normalized_path"
-            };
-            clauses.push(format!("({column} = ? OR instr({column}, ?) = 1)"));
-            params.push(Value::Text(scope.clone()));
-            params.push(Value::Text(format!("{scope}/")));
-        }
-        if !query.extensions.is_empty() {
-            clauses.push(format!(
-                "s.extension IN ({})",
-                vec!["?"; query.extensions.len()].join(", ")
-            ));
-            params.extend(query.extensions.iter().cloned().map(Value::Text));
-        }
-
+        let (clauses, params) = query.filters();
         let sql = format!(
             r#"
 SELECT DISTINCT s.normalized_path
@@ -692,41 +679,12 @@ ORDER BY s.normalized_path ASC
             return Ok(count);
         }
 
-        let mut clauses = vec![
-            "search_segments_fts MATCH ?".to_string(),
-            format!(
-                "s.normalized_path IN ({})",
-                vec!["?"; paths.len()].join(", ")
-            ),
-        ];
-        let mut params = vec![Value::Text(query.fts_query.clone())];
+        let (mut clauses, mut params) = query.filters();
+        clauses.push(format!(
+            "s.normalized_path IN ({})",
+            vec!["?"; paths.len()].join(", ")
+        ));
         params.extend(paths.iter().cloned().map(Value::Text));
-
-        if !query.surfaces.is_empty() {
-            clauses.push(format!(
-                "s.surface IN ({})",
-                vec!["?"; query.surfaces.len()].join(", ")
-            ));
-            params.extend(query.surfaces.iter().cloned().map(Value::Text));
-        }
-        if let Some(scope) = query.scope.as_ref().filter(|scope| !scope.is_empty()) {
-            let column = if query.scope_case_insensitive {
-                "s.normalized_path_lc"
-            } else {
-                "s.normalized_path"
-            };
-            clauses.push(format!("({column} = ? OR instr({column}, ?) = 1)"));
-            params.push(Value::Text(scope.clone()));
-            params.push(Value::Text(format!("{scope}/")));
-        }
-        if !query.extensions.is_empty() {
-            clauses.push(format!(
-                "s.extension IN ({})",
-                vec!["?"; query.extensions.len()].join(", ")
-            ));
-            params.extend(query.extensions.iter().cloned().map(Value::Text));
-        }
-
         let sql = format!(
             r#"
 SELECT COUNT(DISTINCT s.normalized_path)

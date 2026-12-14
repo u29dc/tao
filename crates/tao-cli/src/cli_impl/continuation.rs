@@ -123,16 +123,3 @@ pub(crate) fn prepare_continuation(
     }
     Ok(Some(PageContinuation { token, generation }))
 }
-
-pub(crate) fn decorate_continuation(
-    output: String,
-    continuation: Option<&PageContinuation>,
-) -> Result<String> {
-    let Some(continuation) = continuation else {
-        return Ok(output);
-    };
-    let mut envelope: JsonValue = serde_json::from_str(&output)?;
-    envelope["meta"]["continuation"] = serde_json::json!({"token":continuation.token,
-        "consistency":"generation_bound", "generation":continuation.generation});
-    Ok(serde_json::to_string(&envelope)?)
-}

@@ -68,13 +68,6 @@ pub(crate) fn handle(command: DocCommands, runtime: &mut RuntimeMode) -> Result<
     }
 }
 
-pub(in crate::cli_impl) fn dispatch(
-    command: DocCommands,
-    runtime: &mut RuntimeMode,
-) -> Result<CommandResult> {
-    handle(command, runtime)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

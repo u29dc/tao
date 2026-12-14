@@ -575,95 +575,35 @@ pub(crate) struct DaemonStopAllArgs {
     pub(crate) socket_dir: Option<String>,
 }
 
-impl VaultPathArgs {
-    pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
-        resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
-    }
+// Keep clap and the daemon wire format flat while sharing path resolution.
+macro_rules! impl_vault_resolution {
+    ($($args:ty),+ $(,)?) => {
+        $(impl $args {
+            pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
+                resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
+            }
+        })+
+    };
 }
 
-impl HealthArgs {
-    pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
-        resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
-    }
-}
-
-impl DocReadArgs {
-    pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
-        resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
-    }
-}
-
-impl BaseViewArgs {
-    pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
-        resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
-    }
-}
-
-impl BaseSchemaArgs {
-    pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
-        resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
-    }
-}
-
-impl GraphWindowArgs {
-    pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
-        resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
-    }
-}
-
-impl GraphLinksArgs {
-    pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
-        resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
-    }
-}
-
-impl GraphAuditArgs {
-    pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
-        resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
-    }
-}
-
-impl GraphWalkArgs {
-    pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
-        resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
-    }
-}
-
-impl GraphPathArgs {
-    pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
-        resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
-    }
-}
-
-impl TaskListArgs {
-    pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
-        resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
-    }
-}
-
-impl VaultReindexArgs {
-    pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
-        resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
-    }
-}
-
-impl SearchArgs {
-    pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
-        resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
-    }
-}
-
-impl ValidateArgs {
-    pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
-        resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
-    }
-}
-
-impl QueryArgs {
-    pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
-        resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
-    }
-}
+impl_vault_resolution!(
+    VaultPathArgs,
+    HealthArgs,
+    DocReadArgs,
+    BaseViewArgs,
+    BaseSchemaArgs,
+    GraphWindowArgs,
+    GraphLinksArgs,
+    GraphAuditArgs,
+    GraphWalkArgs,
+    GraphPathArgs,
+    TaskListArgs,
+    VaultReindexArgs,
+    SearchArgs,
+    ValidateArgs,
+    QueryArgs,
+    DocListArgs,
+);
 
 impl DaemonSocketArgs {
     pub(crate) fn resolve_socket(&self) -> Result<String> {
@@ -682,11 +622,5 @@ impl DaemonStartArgs {
             self.vault_root.as_deref(),
             self.db_path.as_deref(),
         )
-    }
-}
-
-impl DocListArgs {
-    pub(crate) fn resolve(&self) -> Result<ResolvedVaultPathArgs> {
-        resolve_vault_paths(self.vault_root.as_deref(), self.db_path.as_deref())
     }
 }

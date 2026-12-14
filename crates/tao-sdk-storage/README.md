@@ -18,9 +18,11 @@ mutations. A complete publication records both generations atomically.
 
 Unified search uses external-content FTS over `search_segments`, with exact
 aliases in `search_aliases`. Derived schemas can be recreated from canonical
-revisions. Ranked candidate queries accept the search service's deterministic
-SQLite scorer so final ranking precedes limits. Parameters are batched, inventory
-paging is bounded, and temporary SQLite work uses file storage.
+revisions. The search service streams one filtered FTS scan, ranks before
+truncation and retains the best hits and distinct files per surface. It tracks one
+score per matching path for exact alias overlap. The separate ranked SQL API
+accepts a caller-supplied SQLite scorer. Parameters are batched, inventory paging
+is bounded and temporary SQLite work uses file storage.
 
 ## Validation
 

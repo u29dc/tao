@@ -219,20 +219,9 @@ pub(crate) fn project_query_docs_row_map(
     map
 }
 
-pub(crate) struct QueryDocsStreamingEnvelope<'a> {
+pub(crate) struct QueryDocsStreamingData<'a> {
     pub(crate) page: &'a tao_sdk_search::SearchQueryProjectedPage,
     pub(crate) columns: &'a [QueryDocsColumn],
-    pub(crate) elapsed: u128,
-}
-
-pub(crate) struct QueryDocsStreamingData<'a> {
-    page: &'a tao_sdk_search::SearchQueryProjectedPage,
-    columns: &'a [QueryDocsColumn],
-}
-
-pub(crate) struct QueryDocsStreamingMeta<'a> {
-    page: &'a tao_sdk_search::SearchQueryProjectedPage,
-    elapsed: u128,
 }
 
 pub(crate) struct QueryDocsStreamingRows<'a> {
@@ -513,31 +502,6 @@ pub(crate) fn collect_docs_rows_for_where_only(
     })
 }
 
-impl Serialize for QueryDocsStreamingEnvelope<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut map = serializer.serialize_map(Some(3))?;
-        map.serialize_entry("ok", &true)?;
-        map.serialize_entry(
-            "data",
-            &QueryDocsStreamingData {
-                page: self.page,
-                columns: self.columns,
-            },
-        )?;
-        map.serialize_entry(
-            "meta",
-            &QueryDocsStreamingMeta {
-                page: self.page,
-                elapsed: self.elapsed,
-            },
-        )?;
-        map.end()
-    }
-}
-
 impl Serialize for QueryDocsStreamingData<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -561,23 +525,6 @@ impl Serialize for QueryDocsStreamingData<'_> {
         map.serialize_entry("total", &self.page.total)?;
         map.serialize_entry("limit", &self.page.limit)?;
         map.serialize_entry("offset", &self.page.offset)?;
-        map.end()
-    }
-}
-
-impl Serialize for QueryDocsStreamingMeta<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let count = u64::try_from(self.page.items.len()).unwrap_or(u64::MAX);
-        let has_more = self.page.offset.saturating_add(count) < self.page.total;
-        let mut map = serializer.serialize_map(Some(5))?;
-        map.serialize_entry("tool", "query.run")?;
-        map.serialize_entry("elapsed", &self.elapsed)?;
-        map.serialize_entry("count", &count)?;
-        map.serialize_entry("total", &self.page.total)?;
-        map.serialize_entry("hasMore", &has_more)?;
         map.end()
     }
 }

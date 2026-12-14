@@ -293,6 +293,16 @@ def run_relevance(binary, report, env):
     try:
         bench.run_json([str(binary), 'vault', 'daemon', 'start', '--socket', str(socket)], env)
         started = True
+        # Bind the daemon to its initial publication before priming cache hits,
+        # just as the CLI benchmark does. A first-read background refresh can
+        # otherwise invalidate a primed entry between two identical requests.
+        bench.run_json(
+            bench.command(
+                binary, ['vault', 'reindex', '--wait-content-ms', '60000'],
+                vault, database, 'daemon-miss', socket,
+            ),
+            env,
+        )
         for mode in ('direct', 'daemon-hit', 'daemon-miss'):
             for judgment in JUDGMENTS:
                 windows = {}

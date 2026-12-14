@@ -247,26 +247,6 @@ pub(crate) fn runtime_error(code: &'static str, message: impl Into<String>) -> a
     .into()
 }
 
-pub(crate) fn decorate_runtime_output(
-    output: String,
-    backend: &str,
-    cache: &str,
-    refresh_pending: bool,
-    request_id: &str,
-) -> Result<String> {
-    let mut envelope: JsonValue =
-        serde_json::from_str(&output).context("parse runtime envelope")?;
-    envelope["meta"]["runtime"] = serde_json::json!({
-        "backend": backend,
-        "resultCache": cache,
-        "refreshPending": refresh_pending,
-        "requestId": request_id,
-        "protocolVersion": DAEMON_PROTOCOL_VERSION,
-        "buildId": env!("TAO_BUILD_ID"),
-    });
-    serde_json::to_string(&envelope).context("serialize runtime envelope")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

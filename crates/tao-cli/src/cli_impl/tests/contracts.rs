@@ -1110,3 +1110,33 @@ fn vault_open_respects_db_path_override() {
         assert!(custom_db.exists(), "expected override sqlite path to exist");
     });
 }
+
+#[test]
+fn direct_response_limit_excludes_transport_fields_but_counts_payload() {
+    let page = PageContinuation {
+        token: "a".repeat(64),
+        generation: "1:2".into(),
+    };
+    let context = ResponseContext {
+        backend: "direct",
+        cache: "bypass",
+        pending: false,
+        request_id: "test",
+        continuation: Some(&page),
+    };
+    let mut result = CommandResult {
+        command: "query.run".into(),
+        summary: String::new(),
+        args: JsonValue::String(String::new()),
+    };
+    let overhead = render_output(true, &result).unwrap().len();
+    result.args = JsonValue::String("x".repeat(MAX_DAEMON_RESPONSE_BYTES as usize - overhead));
+    let output = context.render(&result, Duration::ZERO).unwrap();
+    assert!(output.len() > MAX_DAEMON_RESPONSE_BYTES as usize);
+    assert!(output.contains(r#""generation":"1:2""#));
+    if let JsonValue::String(value) = &mut result.args {
+        value.push('x');
+    }
+    let error = context.render(&result, Duration::ZERO).unwrap_err();
+    assert_eq!(classify_cli_error(&error).error.code, "response_too_large");
+}

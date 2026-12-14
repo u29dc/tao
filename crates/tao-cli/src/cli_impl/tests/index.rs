@@ -136,22 +136,7 @@ fn deep_health_reports_index_lag_from_reconciliation_drift() {
         fs::create_dir_all(vault_root.join("notes")).expect("create notes dir");
         fs::write(vault_root.join("notes/a.md"), "# A").expect("write a");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         fs::write(vault_root.join("notes/b.md"), "# B").expect("write drifted file");
 

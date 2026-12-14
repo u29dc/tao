@@ -58,22 +58,7 @@ fn graph_neighbors_supports_direction_filtering() {
         fs::write(vault_root.join("notes/c.md"), "# C\n").expect("write c");
         fs::write(vault_root.join("notes/d.md"), "# D\n[[notes/a.md]]\n").expect("write d");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let neighbors = Cli::parse_from([
             "tao",
@@ -120,22 +105,7 @@ fn graph_path_reports_found_not_found_and_guardrail_errors() {
         fs::write(vault_root.join("notes/c.md"), "# C\n").expect("write c");
         fs::write(vault_root.join("notes/e.md"), "# E\n").expect("write e");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let found = Cli::parse_from([
             "tao",
@@ -221,22 +191,7 @@ fn graph_components_supports_weak_and_strong_modes() {
         fs::write(vault_root.join("notes/b.md"), "# B\n[[a]]\n[[c]]\n").expect("write b");
         fs::write(vault_root.join("notes/c.md"), "# C\n").expect("write c");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let weak = Cli::parse_from([
             "tao",
@@ -407,22 +362,7 @@ fn graph_walk_can_include_folder_overlay_edges() {
         fs::write(vault_root.join("notes/projects/b.md"), "# B\n").expect("write b");
         fs::write(vault_root.join("notes/meetings/m1.md"), "# M1\n").expect("write m1");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let plain_walk = Cli::parse_from([
             "tao",
@@ -494,22 +434,7 @@ fn graph_unresolved_includes_reason_and_source_fields() {
         )
         .expect("write a");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let unresolved = Cli::parse_from([
             "tao",
@@ -609,22 +534,7 @@ fn graph_snapshot_contracts_match_golden_outputs() {
         let vault_root = tempdir.path().join("vault");
         copy_dir_recursive(&fixture_root, &vault_root).expect("copy graph parity fixture");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let assert_snapshot = |expected_name: &str, cli: Cli| {
             let rendered = render_output(cli.json, &dispatch(cli.command).expect("dispatch"))
@@ -814,22 +724,7 @@ fn graph_links_normalizes_note_path_input_before_lookup() {
             .expect("write source");
         fs::write(vault_root.join("notes/target.md"), "# Target").expect("write target");
 
-        let open = Cli::parse_from([
-            "tao",
-            "vault",
-            "open",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(open.command).expect("open vault");
-        let reindex = Cli::parse_from([
-            "tao",
-            "vault",
-            "reindex",
-            "--vault-root",
-            vault_root.to_string_lossy().as_ref(),
-        ]);
-        dispatch(reindex.command).expect("reindex vault");
+        open_and_reindex_fixture(&vault_root);
 
         let outgoing = Cli::parse_from([
             "tao",
