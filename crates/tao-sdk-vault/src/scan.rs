@@ -132,7 +132,7 @@ impl VaultScanService {
                 }
                 let canonical = self
                     .canonicalizer
-                    .regular_file(&absolute)
+                    .physical_path(&absolute)
                     .map_err(|source| VaultScanError::Canonicalize {
                         path: absolute.clone(),
                         source,

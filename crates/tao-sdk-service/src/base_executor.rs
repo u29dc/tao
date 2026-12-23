@@ -9,9 +9,9 @@ use rusqlite::Connection;
 use serde_json::Value as JsonValue;
 use tao_sdk_bases::{
     BaseAggregateOp, BaseAggregateSpec, BaseCoercionMode, BaseColumnConfig, BaseDiagnostic,
-    BaseFieldType, BaseFilterClause, BaseRelationSpec, BaseRollupOp, BaseRollupSpec,
-    BaseSortClause, BaseSortDirection, TableQueryPlan, coerce_json_value, compare_json_values,
-    compare_optional_json_values, evaluate_filter, validate_base_config_json,
+    BaseFieldType, BaseFilterClause, BaseFilterExpression, BaseRelationSpec, BaseRollupOp,
+    BaseRollupSpec, BaseSortClause, BaseSortDirection, TableQueryPlan, coerce_json_value,
+    compare_json_values, compare_optional_json_values, evaluate_filter, validate_base_config_json,
 };
 use tao_sdk_core::{note_extension_from_path, note_folder_from_path, note_title_from_path};
 use tao_sdk_links::{LinkCasePolicy, LinkResolutionIndex, LinkTarget, parse_link_target};
@@ -53,6 +53,20 @@ pub struct BaseGroupingMetadata {
     pub group_by: Vec<String>,
     /// Aggregate aliases included in grouped rows.
     pub aggregate_aliases: Vec<String>,
+    /// Individual-note groups for an Obsidian view, with boundaries in this page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_groups: Option<Vec<BaseRowGroup>>,
+}
+
+/// One contiguous group of note rows in the current page.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BaseRowGroup {
+    /// Grouping property value, or null for notes with no value.
+    pub value: JsonValue,
+    /// Zero-based first row relative to the page.
+    pub first_row: usize,
+    /// Number of rows in this page with the group value.
+    pub row_count: usize,
 }
 
 /// Relation resolution diagnostic scoped to base execution.
@@ -208,7 +222,16 @@ impl BaseTableExecutorService {
             });
         }
 
-        for filter in &plan.filters {
+        let expression_clauses = plan
+            .filter_expression
+            .iter()
+            .flat_map(BaseFilterExpression::clauses)
+            .collect::<Vec<_>>();
+        for filter in plan
+            .filters
+            .iter()
+            .chain(expression_clauses.iter().copied())
+        {
             tao_sdk_bases::validate_filter_operand(filter.op, &filter.value).map_err(|error| {
                 BaseTableExecutorError::InvalidPlan {
                     reason: format!("invalid filter '{}': {error:?}", filter.key),
@@ -260,7 +283,25 @@ impl BaseTableExecutorService {
             .iter()
             .cloned()
             .partition(|filter| derived_keys.contains(filter.key.as_str()));
-        candidates = filter_candidates(candidates, &independent_filters)?;
+        let (derived_expression, independent_expression) =
+            plan.filter_expression
+                .as_ref()
+                .map_or((None, None), |expression| {
+                    if expression_clauses
+                        .iter()
+                        .any(|clause| derived_keys.contains(clause.key.as_str()))
+                    {
+                        (Some(expression), None)
+                    } else {
+                        (None, Some(expression))
+                    }
+                });
+        candidates = filter_candidates(
+            candidates,
+            &independent_filters,
+            independent_expression,
+            options.case_policy,
+        )?;
 
         let mut relation_diagnostics = Vec::new();
         if !plan.relations.is_empty() {
@@ -290,7 +331,12 @@ impl BaseTableExecutorService {
             apply_rollups(connection, &mut candidates, &plan.rollups)?;
         }
 
-        let mut candidates = filter_candidates(candidates, &derived_filters)?;
+        let mut candidates = filter_candidates(
+            candidates,
+            &derived_filters,
+            derived_expression,
+            options.case_policy,
+        )?;
         let grouped_mode = !plan.group_by.is_empty() || !plan.aggregates.is_empty();
         if !grouped_mode {
             // Select only the requested sorted prefix when summaries do not require an order.
@@ -344,6 +390,7 @@ impl BaseTableExecutorService {
                     .iter()
                     .map(|aggregate| aggregate.alias.clone())
                     .collect(),
+                row_groups: None,
             });
             (total, Vec::new(), grouping, rows)
         } else {
@@ -353,13 +400,39 @@ impl BaseTableExecutorService {
             } else {
                 Vec::new()
             };
+            let mut row_groups: Vec<BaseRowGroup> = Vec::new();
             let rows = candidates
                 .into_iter()
                 .skip(plan.offset)
                 .take(plan.limit)
-                .map(|row| project_table_row(row, &plan.columns))
+                .enumerate()
+                .map(|(index, row)| {
+                    if let Some(group) = &plan.row_group_by {
+                        let value = row.lookup_value(&group.key).unwrap_or(JsonValue::Null);
+                        if let Some(last) = row_groups.last_mut()
+                            && compare_json_values(&last.value, &value).is_eq()
+                        {
+                            last.row_count += 1;
+                        } else {
+                            row_groups.push(BaseRowGroup {
+                                value,
+                                first_row: index,
+                                row_count: 1,
+                            });
+                        }
+                    }
+                    project_table_row(row, &plan.columns)
+                })
                 .collect::<Vec<_>>();
-            (total, summaries, None, rows)
+            let grouping = plan
+                .row_group_by
+                .as_ref()
+                .map(|group| BaseGroupingMetadata {
+                    group_by: vec![group.key.clone()],
+                    aggregate_aliases: Vec::new(),
+                    row_groups: Some(row_groups),
+                });
+            (total, summaries, grouping, rows)
         };
 
         Ok(BaseTablePage {
@@ -799,26 +872,77 @@ fn compute_aggregate_value(
 fn filter_candidates(
     rows: Vec<TableRowCandidate>,
     filters: &[BaseFilterClause],
+    expression: Option<&BaseFilterExpression>,
+    case_policy: CasePolicy,
 ) -> Result<Vec<TableRowCandidate>, BaseTableExecutorError> {
     rows.into_iter()
         .filter_map(|row| {
             for filter in filters {
-                match evaluate_filter(row.value(&filter.key).as_deref(), filter.op, &filter.value) {
+                match evaluate_clause(&row, filter) {
                     Ok(true) => {}
                     Ok(false) => return None,
-                    Err(error) => {
-                        return Some(Err(BaseTableExecutorError::InvalidPlan {
-                            reason: format!(
-                                "filter '{}' on '{}': {error:?}",
-                                filter.key, row.file_path
-                            ),
-                        }));
-                    }
+                    Err(error) => return Some(Err(error)),
                 }
             }
-            Some(Ok(row))
+            match expression.map_or(Ok(true), |expr| {
+                evaluate_expression(&row, expr, case_policy)
+            }) {
+                Ok(true) => Some(Ok(row)),
+                Ok(false) => None,
+                Err(error) => Some(Err(error)),
+            }
         })
         .collect()
+}
+
+fn evaluate_clause(
+    row: &TableRowCandidate,
+    filter: &BaseFilterClause,
+) -> Result<bool, BaseTableExecutorError> {
+    evaluate_filter(row.value(&filter.key).as_deref(), filter.op, &filter.value).map_err(|error| {
+        BaseTableExecutorError::InvalidPlan {
+            reason: format!("filter '{}' on '{}': {error:?}", filter.key, row.file_path),
+        }
+    })
+}
+
+fn evaluate_expression(
+    row: &TableRowCandidate,
+    expression: &BaseFilterExpression,
+    case_policy: CasePolicy,
+) -> Result<bool, BaseTableExecutorError> {
+    use BaseFilterExpression::{All, Any, Clause, InFolder, None as NoMatches};
+    match expression {
+        Clause(filter) => evaluate_clause(row, filter),
+        InFolder(path) => {
+            let path = path.trim().replace('\\', "/");
+            let prefix = tao_sdk_vault::path_match_key(path.trim_matches('/'), case_policy);
+            let folder =
+                tao_sdk_vault::path_match_key(&note_folder_from_path(&row.file_path), case_policy);
+            Ok(prefix.is_empty()
+                || folder == prefix
+                || folder
+                    .strip_prefix(&prefix)
+                    .is_some_and(|suffix| suffix.starts_with('/')))
+        }
+        All(children) => {
+            for child in children {
+                if !evaluate_expression(row, child, case_policy)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Any(children) | NoMatches(children) => {
+            let negate = matches!(expression, NoMatches(_));
+            for child in children {
+                if evaluate_expression(row, child, case_policy)? {
+                    return Ok(!negate);
+                }
+            }
+            Ok(negate)
+        }
+    }
 }
 
 fn compare_sorted_values(

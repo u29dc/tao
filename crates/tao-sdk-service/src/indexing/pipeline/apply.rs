@@ -2,7 +2,7 @@
 use super::budget::{self, IndexWork};
 use super::incremental::{add_link_input_corpus_file_ids, add_link_with_paths_corpus_file_ids};
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 fn state_error(operation: &'static str, error: impl std::fmt::Display) -> FullIndexError {
     FullIndexError::CanonicalState {
@@ -118,6 +118,7 @@ pub(super) fn apply_changes_with_budget(
         .into_iter()
         .map(|file| (file.normalized_path.clone(), file))
         .collect::<HashMap<_, _>>();
+    let mut content_pass = crate::content::ContentPass::default();
     let mut work = IndexWork::default();
     let change_slots = changes.capacity() * size_of::<IndexChange>();
     let mut remaining_changes = changes.iter().map(budget::change_bytes).sum::<usize>();
@@ -175,7 +176,7 @@ pub(super) fn apply_changes_with_budget(
                 let mut asset_captures = HashMap::new();
                 let existing = prior.get(&entry.normalized);
                 let content_needs_refresh = match existing {
-                    Some(file) => crate::ContentIndexService
+                    Some(file) => content_pass
                         .needs_refresh(connection, &file.file_id, &entry.normalized)
                         .map_err(|error| state_error("check_content_identity", error))?,
                     None => false,
@@ -307,7 +308,7 @@ pub(super) fn apply_changes_with_budget(
                             preparation_limit,
                             &mut work,
                         )?;
-                        let batch = crate::ContentIndexService
+                        let batch = content_pass
                             .prepare_with_captures(
                                 connection,
                                 vault_root,
@@ -467,17 +468,20 @@ pub(super) fn apply_changes_with_budget(
         if entry.document_record.is_none() && entry.base_record.is_none() {
             continue;
         }
-        transaction
-            .execute("DELETE FROM properties WHERE file_id=?1", [file_id])
-            .map_err(|source| state_error("clear_properties", source))?;
-        TasksRepository::delete_by_file_id(&transaction, file_id).map_err(|source| {
-            FullIndexError::UpsertTask {
-                source: Box::new(source),
-            }
-        })?;
-        transaction
-            .execute("DELETE FROM bases WHERE file_id=?1", [file_id])
-            .map_err(|source| state_error("clear_base", source))?;
+        // A new inventory ID has no old dependent rows to clear.
+        if prior.contains_key(&entry.file_record.normalized_path) {
+            transaction
+                .execute("DELETE FROM properties WHERE file_id=?1", [file_id])
+                .map_err(|source| state_error("clear_properties", source))?;
+            TasksRepository::delete_by_file_id(&transaction, file_id).map_err(|source| {
+                FullIndexError::UpsertTask {
+                    source: Box::new(source),
+                }
+            })?;
+            transaction
+                .execute("DELETE FROM bases WHERE file_id=?1", [file_id])
+                .map_err(|source| state_error("clear_base", source))?;
+        }
         if let Some(document) = &entry.document_record {
             DocumentsRepository::upsert(&transaction, document)
                 .map_err(|source| state_error("persist_source_revision", source))?;
@@ -572,8 +576,8 @@ pub(super) fn apply_changes_with_budget(
                 structure
             }
         };
-        heading_index.insert(path.clone(), structure.heading_slugs.clone());
-        block_index.insert(path.clone(), structure.block_ids.clone());
+        heading_index.insert(path.clone(), structure.heading_slugs);
+        block_index.insert(path.clone(), structure.block_ids);
         models.insert(
             path.clone(),
             MarkdownIndexDocument {
@@ -585,19 +589,22 @@ pub(super) fn apply_changes_with_budget(
             },
         );
     }
-    // New candidates may change basename tie-breakers. Other edits only invalidate
-    // direct dependents and unresolved references; persisted structure avoids rereads.
+    // Path additions/removals can change basename tie-breakers. With a stable
+    // inventory, only edited notes can change which paths own an alias. Include
+    // both revisions so removing a losing candidate also refreshes the evidence.
+    let mut affected_aliases = HashSet::new();
+    if !inventory_changed && prior_aliases != aliases {
+        for (alias, path) in prior_aliases.iter().chain(&aliases) {
+            if changed_paths.contains(path) {
+                affected_aliases.insert(resolution_index.alias_key(alias));
+            }
+        }
+    }
     for link in &existing_links {
         if inventory_changed
-            || (!changed_paths.is_empty()
-                && (link.is_unresolved
-                    || aliases
-                        .iter()
-                        .chain(prior_aliases.iter())
-                        .any(|(alias, _)| {
-                            tao_sdk_vault::path_match_key(alias, case_policy)
-                                == tao_sdk_vault::path_match_key(&link.raw_target, case_policy)
-                        })))
+            || (!changed_paths.is_empty() && link.is_unresolved)
+            || (!affected_aliases.is_empty()
+                && affected_aliases.contains(&resolution_index.alias_key(&link.raw_target)))
             || link
                 .resolved_path
                 .as_ref()
@@ -614,12 +621,19 @@ pub(super) fn apply_changes_with_budget(
             add_link_with_paths_corpus_file_ids(&mut corpus_ids, link);
         }
     }
-    let mut links_by_source = HashMap::<&str, Vec<&LinkWithPaths>>::new();
+    crate::ContentIndexService
+        .publish(&transaction, &content_batch)
+        .map_err(|source| state_error("publish_asset_content", source))?;
+    let pdf_page_counts = restore_pdf_page_statuses(&transaction, &files)?;
+    let mut links_by_source = HashMap::<&str, HashMap<&str, &LinkWithPaths>>::new();
     for link in &existing_links {
+        if !source_paths.contains(&link.source_path) {
+            continue;
+        }
         links_by_source
             .entry(&link.source_path)
             .or_default()
-            .push(link);
+            .insert(&link.link_id, link);
     }
     let mut links_reindexed = 0;
     for path in source_paths {
@@ -633,30 +647,37 @@ pub(super) fn apply_changes_with_budget(
             &file_id_by_path,
             &heading_index,
             &block_index,
+            &pdf_page_counts,
         );
-        if let Some(old_links) = links_by_source.get(path.as_str()) {
-            for link in old_links {
-                add_link_with_paths_corpus_file_ids(&mut corpus_ids, link);
+        let old_links = links_by_source.get(path.as_str());
+        if let Some(old_links) = old_links {
+            let resolved_ids = resolved
+                .records
+                .iter()
+                .map(|link| link.link_id.as_str())
+                .collect::<std::collections::HashSet<_>>();
+            for (id, link) in old_links {
+                if !resolved_ids.contains(id) {
+                    transaction
+                        .prepare_cached("DELETE FROM links WHERE link_id=?1")
+                        .and_then(|mut statement| statement.execute([id]))
+                        .map_err(|source| state_error("remove_obsolete_link", source))?;
+                    add_link_with_paths_corpus_file_ids(&mut corpus_ids, link);
+                }
             }
         }
-        add_link_input_corpus_file_ids(&mut corpus_ids, &resolved.records);
-        transaction
-            .execute(
-                "DELETE FROM links WHERE source_file_id=?1",
-                [&document.file_id],
-            )
-            .map_err(|source| state_error("replace_source_links", source))?;
-        insert_links_batch(&transaction, &resolved.records)?;
+        for link in upsert_links_batch(&transaction, &resolved.records)? {
+            if let Some(previous) = old_links.and_then(|links| links.get(link.link_id.as_str())) {
+                add_link_with_paths_corpus_file_ids(&mut corpus_ids, previous);
+            }
+            add_link_input_corpus_file_ids(&mut corpus_ids, std::slice::from_ref(link));
+        }
         for evidence in &resolved.evidence {
             LinkEvidenceRepository::upsert(&transaction, evidence)
                 .map_err(|source| state_error("persist_link_evidence", source))?;
         }
         links_reindexed += resolved.records.len() as u64;
     }
-    crate::ContentIndexService
-        .publish(&transaction, &content_batch)
-        .map_err(|source| state_error("publish_asset_content", source))?;
-    restore_pdf_page_statuses(&transaction, &files)?;
     corpus_ids.extend(
         tao_sdk_storage::IndexGenerationRepository::dirty_files(&transaction)
             .map_err(|error| state_error("load_publication_dependencies", error))?,
@@ -665,10 +686,9 @@ pub(super) fn apply_changes_with_budget(
         .map_err(|error| state_error("read_derived_generation", error))?;
     let canonical_changed = generations.canonical_generation != generations.search_generation;
     let corpus_ids = corpus_ids.into_iter().collect::<Vec<_>>();
-    let full_corpus = force_full_corpus
-        || before_status.search_index_stale
-        || inventory_changed
-        || bases_reindexed > 0;
+    // File and Base changes have explicit scopes in the partial refresh, including
+    // old graph endpoints and removed Base projections.
+    let full_corpus = force_full_corpus || before_status.search_index_stale;
     let refresh = if full_corpus {
         crate::SearchCorpusService
             .rebuild_in_transaction(&transaction, case_policy)
@@ -831,28 +851,36 @@ pub(super) fn repair_canonical_links(
             tasks: Vec::new(),
         });
     }
+    let pdf_page_counts = restore_pdf_page_statuses(connection, &files)?;
     for document in documents {
-        let resolved = resolve_document_link_records(&document, &index, &ids, &headings, &blocks);
+        let resolved = resolve_document_link_records(
+            &document,
+            &index,
+            &ids,
+            &headings,
+            &blocks,
+            &pdf_page_counts,
+        );
         connection
             .execute(
                 "DELETE FROM links WHERE source_file_id=?1",
                 [&document.file_id],
             )
             .map_err(|error| state_error("clear_repaired_links", error))?;
-        insert_links_batch(connection, &resolved.records)?;
+        upsert_links_batch(connection, &resolved.records)?;
         for evidence in resolved.evidence {
             LinkEvidenceRepository::upsert(connection, &evidence)
                 .map_err(|error| state_error("publish_repaired_link", error))?;
         }
     }
-    restore_pdf_page_statuses(connection, &files)?;
     Ok(())
 }
 
 fn restore_pdf_page_statuses(
     connection: &Connection,
     files: &[tao_sdk_storage::FileRecord],
-) -> Result<(), FullIndexError> {
+) -> Result<HashMap<String, u32>, FullIndexError> {
+    let mut page_counts = HashMap::new();
     for file in files
         .iter()
         .filter(|file| file_kind(Path::new(&file.normalized_path)) == FileKind::Pdf)
@@ -870,6 +898,9 @@ fn restore_pdf_page_statuses(
             .and_then(|count| u32::try_from(count).ok());
         crate::revalidate_pdf_page_links(connection, &file.file_id, count)
             .map_err(|error| state_error("validate_pdf_page_links", error))?;
+        if let Some(count) = count {
+            page_counts.insert(file.file_id.clone(), count);
+        }
     }
-    Ok(())
+    Ok(page_counts)
 }

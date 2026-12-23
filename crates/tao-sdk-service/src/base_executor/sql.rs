@@ -12,6 +12,8 @@ pub(super) fn execute_simple_sql_page(
         || !plan.relations.is_empty()
         || !plan.rollups.is_empty()
         || !plan.group_by.is_empty()
+        || plan.filter_expression.is_some()
+        || plan.row_group_by.is_some()
         || !plan.aggregates.is_empty()
         || plan
             .sorts

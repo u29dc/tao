@@ -803,6 +803,8 @@ fn base_table_executor_filters_sorts_and_projects_rows() {
     }
 
     let plan = TableQueryPlan {
+        filter_expression: None,
+        row_group_by: None,
         view_name: "Projects".to_string(),
         source_prefix: Some("notes/projects".to_string()),
         required_property_keys: vec![
@@ -917,6 +919,8 @@ fn base_table_executor_supports_grouped_aggregate_output() {
     }
 
     let plan = TableQueryPlan {
+        filter_expression: None,
+        row_group_by: None,
         view_name: "Projects".to_string(),
         source_prefix: Some("notes/projects".to_string()),
         required_property_keys: vec!["status".to_string(), "priority".to_string()],
@@ -1007,6 +1011,8 @@ fn base_table_executor_resolves_relations_and_rollups() {
     }
 
     let plan = TableQueryPlan {
+        filter_expression: None,
+        row_group_by: None,
         view_name: "Projects".to_string(),
         source_prefix: Some("notes/projects".to_string()),
         required_property_keys: vec!["meetings".to_string(), "duration".to_string()],
@@ -1101,6 +1107,8 @@ fn base_table_executor_resolves_short_wikilink_relation_tokens() {
     }
 
     let plan = TableQueryPlan {
+        filter_expression: None,
+        row_group_by: None,
         view_name: "Projects".to_string(),
         source_prefix: Some("notes/projects".to_string()),
         required_property_keys: vec!["meetings".to_string(), "duration".to_string()],
@@ -1200,6 +1208,8 @@ fn base_table_executor_applies_sort_and_pagination_offset() {
     }
 
     let plan = TableQueryPlan {
+        filter_expression: None,
+        row_group_by: None,
         view_name: "Projects".to_string(),
         source_prefix: Some("notes/projects".to_string()),
         required_property_keys: vec!["due".to_string()],
@@ -1274,6 +1284,8 @@ fn base_table_executor_parallel_fast_path_is_deterministic() {
     }
 
     let plan = TableQueryPlan {
+        filter_expression: None,
+        row_group_by: None,
         view_name: "Projects".to_string(),
         source_prefix: Some("notes/projects".to_string()),
         required_property_keys: vec!["due".to_string()],
@@ -1346,6 +1358,8 @@ fn base_table_executor_excludes_non_markdown_files_from_candidates() {
     FilesRepository::insert(&connection, &non_markdown).expect("insert text");
 
     let plan = TableQueryPlan {
+        filter_expression: None,
+        row_group_by: None,
         view_name: "Projects".to_string(),
         source_prefix: Some("notes/projects".to_string()),
         required_property_keys: Vec::new(),
@@ -1390,6 +1404,8 @@ fn base_table_executor_exposes_file_extension_builtin() {
     .expect("insert markdown");
 
     let plan = TableQueryPlan {
+        filter_expression: None,
+        row_group_by: None,
         view_name: "Projects".to_string(),
         source_prefix: Some("notes/projects".to_string()),
         required_property_keys: vec!["file_ext".to_string()],
@@ -1451,6 +1467,8 @@ fn base_table_executor_reports_invalid_property_json_payloads() {
     .expect("upsert malformed property");
 
     let plan = TableQueryPlan {
+        filter_expression: None,
+        row_group_by: None,
         view_name: "Projects".to_string(),
         source_prefix: Some("notes/projects".to_string()),
         required_property_keys: vec!["status".to_string()],
@@ -1497,6 +1515,8 @@ fn base_validation_service_validates_by_id_and_path() {
     .expect("insert base file");
     let config_json = serde_json::to_string(&BaseDocument {
         views: vec![BaseViewDefinition {
+            filter_expression: None,
+            row_group_by: None,
             name: "Projects".to_string(),
             kind: BaseViewKind::Table,
             source: None,

@@ -326,7 +326,7 @@ views:
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(
             diagnostics[0].get("field").and_then(JsonValue::as_str),
-            Some("filters.and")
+            Some("filters")
         );
     });
 }

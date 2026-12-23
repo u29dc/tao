@@ -20,6 +20,9 @@ pub struct BaseViewDefinition {
     /// Filter clauses.
     #[serde(default)]
     pub filters: Vec<BaseFilterClause>,
+    /// Additional recursive Obsidian filter, conjoined with flat predicates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_expression: Option<BaseFilterExpression>,
     /// Sort clauses.
     #[serde(default)]
     pub sorts: Vec<BaseSortClause>,
@@ -29,6 +32,9 @@ pub struct BaseViewDefinition {
     /// Group-by key list.
     #[serde(default)]
     pub group_by: Vec<String>,
+    /// Obsidian row grouping leaves each note in its own row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_group_by: Option<BaseSortClause>,
     /// Aggregate projection definitions.
     #[serde(default)]
     pub aggregates: Vec<BaseAggregateSpec>,
@@ -69,6 +75,38 @@ pub struct BaseFilterClause {
     pub op: BaseFilterOp,
     /// JSON value payload for the operator.
     pub value: serde_json::Value,
+}
+
+/// Boolean filter tree used by Obsidian Bases.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BaseFilterExpression {
+    All(Vec<Self>),
+    Any(Vec<Self>),
+    None(Vec<Self>),
+    Clause(BaseFilterClause),
+    InFolder(String),
+}
+
+impl BaseFilterExpression {
+    /// Return scalar leaves in expression order for validation and property hydration.
+    pub fn clauses(&self) -> Vec<&BaseFilterClause> {
+        let mut clauses = Vec::new();
+        self.collect_clauses(&mut clauses);
+        clauses
+    }
+
+    fn collect_clauses<'a>(&'a self, clauses: &mut Vec<&'a BaseFilterClause>) {
+        match self {
+            Self::All(items) | Self::Any(items) | Self::None(items) => {
+                for item in items {
+                    item.collect_clauses(clauses);
+                }
+            }
+            Self::Clause(clause) => clauses.push(clause),
+            Self::InFolder(_) => {}
+        }
+    }
 }
 
 /// Supported filter operators.
@@ -235,12 +273,18 @@ pub struct TableQueryPlan {
     pub required_property_keys: Vec<String>,
     /// Normalized filter predicates.
     pub filters: Vec<BaseFilterClause>,
+    /// Additional recursive Obsidian filter, conjoined with flat predicates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_expression: Option<BaseFilterExpression>,
     /// Normalized sort clauses.
     pub sorts: Vec<BaseSortClause>,
     /// Normalized column list.
     pub columns: Vec<BaseColumnConfig>,
     /// Group-by key list.
     pub group_by: Vec<String>,
+    /// Obsidian row grouping leaves each note in its own row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_group_by: Option<BaseSortClause>,
     /// Aggregate definitions.
     pub aggregates: Vec<BaseAggregateSpec>,
     /// Relation definitions.

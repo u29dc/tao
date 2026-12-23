@@ -231,9 +231,20 @@ impl PathCanonicalizationService {
                 }
             }
         }
-        self.canonicalize(&absolute)?;
-        // Preserve the walk/input path even on filesystems with a different
-        // canonical Unicode spelling. Canonicalization above validates the root.
+        // Confirm containment after walking all components. Retain physical
+        // spelling and avoid constructing a second normalized path and match key.
+        let resolved = fs::canonicalize(&absolute).map_err(|source| {
+            PathCanonicalizationError::InputCanonicalize {
+                path: absolute.clone(),
+                source,
+            }
+        })?;
+        if !resolved.starts_with(&self.root) {
+            return Err(PathCanonicalizationError::OutsideVault {
+                root: self.root.clone(),
+                path: resolved,
+            });
+        }
         let relative = relative.to_path_buf();
         let match_key = path_match_key(&normalized, self.case_policy);
         Ok(CanonicalPath {

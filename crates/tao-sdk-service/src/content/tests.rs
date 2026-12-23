@@ -1364,3 +1364,40 @@ fn completed_spools_do_not_require_writer_lock_for_collection() {
     assert!(!spool.join(name).exists());
     assert_eq!(ContentRepository::counts(&connection).unwrap().complete, 1);
 }
+
+#[test]
+fn foreground_limit_defers_new_pdfs_and_workers_can_resume_them() {
+    let (temp, mut db) = fixture();
+    let root = temp.path();
+    let spool = content_spool_root(&db, root);
+    let files = (0..=FOREGROUND_PDF_LIMIT)
+        .map(|i| record(root, &format!("doc-{i}.pdf"), b"%PDF-1.4\n"))
+        .collect::<Vec<_>>();
+    for file in &files {
+        FilesRepository::upsert(&db, file).unwrap();
+    }
+    let service = ContentIndexService;
+    let batch = service.prepare(&db, root, &spool, &files).unwrap();
+    let status = service.publish(&db, &batch).unwrap();
+    assert_eq!(status.deferred_captures, 1);
+    assert_eq!(status.queued, files.len() as u64);
+    assert!(!status.extraction_complete);
+    let last = files.last().unwrap();
+    assert_eq!(
+        ContentRepository::deferred_file(&db).unwrap(),
+        Some(last.file_id.clone())
+    );
+    service
+        .retry_deferred_capture(&mut db, root, &spool, CasePolicy::Sensitive)
+        .unwrap();
+    let status = service.status(&db).unwrap();
+    assert_eq!(status.deferred_captures, 0);
+    assert_eq!(status.queued, files.len() as u64);
+    assert!(
+        !ContentRepository::get(&db, &last.file_id)
+            .unwrap()
+            .unwrap()
+            .desired_revision
+            .is_empty()
+    );
+}

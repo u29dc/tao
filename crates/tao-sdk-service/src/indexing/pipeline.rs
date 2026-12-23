@@ -229,10 +229,13 @@ DO UPDATE SET
     Ok(())
 }
 
-fn insert_links_batch(
+fn upsert_links_batch<'a>(
     connection: &Connection,
-    records: &[LinkRecordInput],
-) -> Result<(), FullIndexError> {
+    records: &'a [LinkRecordInput],
+) -> Result<Vec<&'a LinkRecordInput>, FullIndexError> {
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut statement = connection
         .prepare_cached(
             r#"
@@ -248,15 +251,29 @@ INSERT INTO links (
   source_field
 )
 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+ON CONFLICT(link_id) DO UPDATE SET
+  source_file_id=excluded.source_file_id,
+  raw_target=excluded.raw_target,
+  resolved_file_id=excluded.resolved_file_id,
+  heading_slug=excluded.heading_slug,
+  block_id=excluded.block_id,
+  is_unresolved=excluded.is_unresolved,
+  unresolved_reason=excluded.unresolved_reason,
+  source_field=excluded.source_field
+WHERE (links.source_file_id, links.raw_target, links.resolved_file_id, links.heading_slug,
+       links.block_id, links.is_unresolved, links.unresolved_reason, links.source_field)
+IS NOT (excluded.source_file_id, excluded.raw_target, excluded.resolved_file_id, excluded.heading_slug,
+        excluded.block_id, excluded.is_unresolved, excluded.unresolved_reason, excluded.source_field)
 "#,
         )
         .map_err(|source| FullIndexError::ExecuteSql {
-            operation: "prepare_bulk_insert_links",
+            operation: "prepare_bulk_upsert_links",
             source: Box::new(source),
         })?;
 
+    let mut changed = Vec::new();
     for record in records {
-        statement
+        let written = statement
             .execute(params![
                 record.link_id,
                 record.source_file_id,
@@ -269,12 +286,15 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                 record.source_field
             ])
             .map_err(|source| FullIndexError::ExecuteSql {
-                operation: "bulk_insert_links",
+                operation: "bulk_upsert_links",
                 source: Box::new(source),
             })?;
+        if written != 0 {
+            changed.push(record);
+        }
     }
 
-    Ok(())
+    Ok(changed)
 }
 
 fn build_property_records(
@@ -580,6 +600,7 @@ fn resolve_document_link_records(
     file_id_by_path: &HashMap<String, String>,
     heading_index: &HashMap<String, Vec<String>>,
     block_index: &HashMap<String, Vec<String>>,
+    pdf_page_counts: &HashMap<String, u32>,
 ) -> ResolvedLinkBatch {
     let mut records = Vec::with_capacity(document.links.len());
     let mut evidence = Vec::with_capacity(document.links.len());
@@ -596,7 +617,9 @@ fn resolve_document_link_records(
             resolution.resolved_path.as_deref(),
             heading_index,
             block_index,
-            None,
+            resolved_file_id
+                .as_ref()
+                .and_then(|file_id| pdf_page_counts.get(file_id).copied()),
         );
         let heading_slug = match &indexed.target.fragment {
             Some(LinkFragment::Heading(value)) => Some(slugify_heading(value)),

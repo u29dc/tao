@@ -290,7 +290,7 @@ impl LinkResolutionIndex {
             if result.resolved_path.is_some() {
                 return result;
             }
-            let key = apply_case_policy(&normalize_path_like(&target.path), self.case_policy);
+            let key = self.alias_key(&target.path);
             let mut aliases = finish_resolution(
                 self.by_alias.get(&key).cloned().unwrap_or_default(),
                 source_path,

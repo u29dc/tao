@@ -114,7 +114,7 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
         record: &FileRecordInput,
     ) -> Result<(), FilesRepositoryError> {
         connection
-            .execute(
+            .prepare_cached(
                 r#"
 INSERT INTO files (
   file_id,
@@ -138,7 +138,9 @@ DO UPDATE SET
   is_markdown = excluded.is_markdown,
   indexed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 "#,
-                params![
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
                     record.file_id,
                     record.normalized_path,
                     record.match_key,
@@ -147,8 +149,8 @@ DO UPDATE SET
                     record.modified_unix_ms,
                     record.hash_blake3,
                     i64::from(record.is_markdown)
-                ],
-            )
+                ])
+            })
             .map_err(|source| FilesRepositoryError::Sql {
                 operation: "upsert",
                 source,

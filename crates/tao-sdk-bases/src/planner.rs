@@ -5,8 +5,9 @@ use serde_json::Map as JsonMap;
 use thiserror::Error;
 
 use crate::ast::{
-    BaseAggregateSpec, BaseColumnConfig, BaseDocument, BaseFilterClause, BaseRelationSpec,
-    BaseRollupSpec, BaseSortClause, BaseViewRegistryEntry, TableQueryPlan, TableQueryPlanRequest,
+    BaseAggregateSpec, BaseColumnConfig, BaseDocument, BaseFilterClause, BaseFilterExpression,
+    BaseRelationSpec, BaseRollupSpec, BaseSortClause, BaseViewRegistryEntry, TableQueryPlan,
+    TableQueryPlanRequest,
 };
 
 /// Registry over parsed base views.
@@ -58,6 +59,28 @@ impl BaseViewRegistry {
                     }
                 })?,
             );
+            if let Some(expression) = &view.filter_expression {
+                config.insert(
+                    "filter_expression".to_string(),
+                    serde_json::to_value(expression).map_err(|source| {
+                        BaseViewRegistryError::SerializeConfig {
+                            view_name: view.name.clone(),
+                            source,
+                        }
+                    })?,
+                );
+            }
+            if let Some(group) = &view.row_group_by {
+                config.insert(
+                    "row_group_by".to_string(),
+                    serde_json::to_value(group).map_err(|source| {
+                        BaseViewRegistryError::SerializeConfig {
+                            view_name: view.name.clone(),
+                            source,
+                        }
+                    })?,
+                );
+            }
             config.insert(
                 "sorts".to_string(),
                 serde_json::to_value(&view.sorts).map_err(|source| {
@@ -184,7 +207,23 @@ impl BaseTableQueryPlanner {
             (!normalized.is_empty()).then_some(normalized)
         });
         let filters = config.filters;
-        let sorts = config.sorts;
+        let filter_expression = config.filter_expression;
+        let row_group_by = config.row_group_by;
+        let mut sorts = config.sorts;
+        if let Some(group) = &row_group_by {
+            sorts.retain(|sort| sort.key != group.key);
+            sorts.insert(0, group.clone());
+        }
+        let filter_keys = || {
+            filters
+                .iter()
+                .chain(
+                    filter_expression
+                        .iter()
+                        .flat_map(BaseFilterExpression::clauses),
+                )
+                .map(|filter| filter.key.as_str())
+        };
         let mut columns = config.columns;
         let group_by = config.group_by;
         let aggregates = config.aggregates;
@@ -193,9 +232,7 @@ impl BaseTableQueryPlanner {
 
         if columns.is_empty() {
             let mut seen = HashSet::new();
-            columns = filters
-                .iter()
-                .map(|f| f.key.as_str())
+            columns = filter_keys()
                 .chain(sorts.iter().map(|s| s.key.as_str()))
                 .chain(group_by.iter().map(String::as_str))
                 .chain(aggregates.iter().map(|a| a.alias.as_str()))
@@ -211,7 +248,7 @@ impl BaseTableQueryPlanner {
                 .collect();
         }
         let required_property_keys = collect_required_property_keys(
-            &filters,
+            filter_keys(),
             &sorts,
             &columns,
             &group_by,
@@ -235,9 +272,11 @@ impl BaseTableQueryPlanner {
             source_prefix,
             required_property_keys,
             filters,
+            filter_expression,
             sorts,
             columns,
             group_by,
+            row_group_by,
             aggregates,
             relations,
             rollups,
@@ -254,11 +293,15 @@ struct RegistryTableConfig {
     #[serde(default)]
     filters: Vec<BaseFilterClause>,
     #[serde(default)]
+    filter_expression: Option<BaseFilterExpression>,
+    #[serde(default)]
     sorts: Vec<BaseSortClause>,
     #[serde(default)]
     columns: Vec<BaseColumnConfig>,
     #[serde(default)]
     group_by: Vec<String>,
+    #[serde(default)]
+    row_group_by: Option<BaseSortClause>,
     #[serde(default)]
     aggregates: Vec<BaseAggregateSpec>,
     #[serde(default)]
@@ -267,14 +310,14 @@ struct RegistryTableConfig {
     rollups: Vec<BaseRollupSpec>,
 }
 
-fn collect_required_property_keys(
-    filters: &[BaseFilterClause],
-    sorts: &[BaseSortClause],
-    columns: &[BaseColumnConfig],
-    group_by: &[String],
-    aggregates: &[BaseAggregateSpec],
-    relations: &[BaseRelationSpec],
-    rollups: &[BaseRollupSpec],
+fn collect_required_property_keys<'a>(
+    filter_keys: impl Iterator<Item = &'a str>,
+    sorts: &'a [BaseSortClause],
+    columns: &'a [BaseColumnConfig],
+    group_by: &'a [String],
+    aggregates: &'a [BaseAggregateSpec],
+    relations: &'a [BaseRelationSpec],
+    rollups: &'a [BaseRollupSpec],
 ) -> Vec<String> {
     let mut keys = Vec::new();
     let mut dedupe = HashSet::new();
@@ -283,9 +326,7 @@ fn collect_required_property_keys(
         .map(|rollup| rollup.alias.as_str())
         .collect::<HashSet<_>>();
 
-    for key in filters
-        .iter()
-        .map(|filter| filter.key.as_str())
+    for key in filter_keys
         .chain(sorts.iter().map(|sort| sort.key.as_str()))
         .chain(columns.iter().map(|column| column.key.as_str()))
         .chain(group_by.iter().map(String::as_str))

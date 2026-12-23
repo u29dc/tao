@@ -1316,10 +1316,9 @@ pub fn revalidate_pdf_page_links(
     page_count: Option<u32>,
 ) -> rusqlite::Result<usize> {
     let status = "CASE WHEN json_extract(fragment_json,'$.kind')='invalid_page' THEN 'bad_page' WHEN ?2 IS NULL THEN 'pending' WHEN json_extract(fragment_json,'$.value') BETWEEN 1 AND ?2 THEN 'resolved' ELSE 'bad_page' END";
-    connection.execute(
+    connection.prepare_cached(
         &format!("UPDATE link_evidence SET fragment_status={status} WHERE link_id IN (SELECT link_id FROM links WHERE resolved_file_id=?1) AND json_extract(fragment_json,'$.kind') IN ('page','invalid_page') AND fragment_status IS NOT ({status})"),
-        params![file_id,page_count],
-    )
+    )?.execute(params![file_id,page_count])
 }
 
 #[cfg(test)]

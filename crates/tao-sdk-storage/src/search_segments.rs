@@ -188,7 +188,7 @@ pub struct SearchSegmentRepository;
 impl SearchSegmentRepository {
     /// Inspect required derived objects without reading source rows or changing state.
     pub fn schema_complete(connection: &Connection) -> Result<bool, SearchSegmentRepositoryError> {
-        connection.query_row("SELECT COUNT(*)=13 FROM sqlite_schema WHERE name IN ('derived_dirty_files','search_segments','search_aliases','search_segments_fts','search_segments_fts_ai','search_segments_fts_au','search_segments_fts_ad','count_search_segments_insert','count_search_segments_delete','count_search_aliases_insert','count_search_aliases_delete','mark_search_segments_update','mark_search_aliases_update')",[],|row|row.get(0)).map_err(|source| SearchSegmentRepositoryError::Sql { operation:"inspect_derived_schema",source })
+        connection.query_row("SELECT COUNT(*)=14 FROM sqlite_schema WHERE name IN ('idx_search_segments_file','derived_dirty_files','search_segments','search_aliases','search_segments_fts','search_segments_fts_ai','search_segments_fts_au','search_segments_fts_ad','count_search_segments_insert','count_search_segments_delete','count_search_aliases_insert','count_search_aliases_delete','mark_search_segments_update','mark_search_aliases_update')",[],|row|row.get(0)).map_err(|source| SearchSegmentRepositoryError::Sql { operation:"inspect_derived_schema",source })
     }
 
     /// Recreate only reproducible derived objects inside the caller's publication transaction.
@@ -202,6 +202,84 @@ impl SearchSegmentRepository {
             })?;
         connection.execute("UPDATE index_generations SET segments_total=0,aliases_total=0,search_generation=-1 WHERE singleton=1",[]).map_err(|source| SearchSegmentRepositoryError::Sql { operation:"reset_derived_counters",source })?;
         Ok(())
+    }
+
+    /// Load a complete corpus in one publication transaction. SQLite can sort
+    /// secondary keys once and stream the FTS rebuild instead of flushing FTS
+    /// postings at every insert. Keep constraints live and summarize inserted
+    /// rows once before publication. The loader populates both cleared tables.
+    pub fn bulk_load<T, E>(
+        connection: &Connection,
+        load: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<SearchSegmentRepositoryError>,
+    {
+        let execute = |sql: &str| {
+            connection
+                .execute_batch(sql)
+                .map_err(|source| SearchSegmentRepositoryError::Sql {
+                    operation: "bulk_search_load",
+                    source,
+                })
+        };
+        // Use only compiled schema definitions, never SQL read from a vault.
+        let mut drop_sql = String::new();
+        let mut restore_sql = String::new();
+        let schema = crate::SEARCH_SCHEMA_SQL.replace("\r\n", "\n");
+        let mut triggers = 0;
+        for definition in schema.split("\n\n").map(str::trim) {
+            if let Some(index) = definition.strip_prefix("CREATE INDEX idx_search_") {
+                let name = index
+                    .split_whitespace()
+                    .next()
+                    .expect("compiled index name");
+                drop_sql.push_str(&format!("DROP INDEX IF EXISTS idx_search_{name};\n"));
+            } else if let Some(trigger) = definition.strip_prefix("CREATE TRIGGER ")
+                && let Some(
+                    name @ ("search_segments_fts_ai"
+                    | "count_search_segments_insert"
+                    | "count_search_aliases_insert"),
+                ) = trigger.split_whitespace().next()
+            {
+                triggers += 1;
+                drop_sql.push_str(&format!("DROP TRIGGER {name};\n"));
+            } else {
+                continue;
+            }
+            restore_sql.push_str(definition);
+            restore_sql.push('\n');
+        }
+        // Unrecognized schema layout or incremental use takes the ordinary path.
+        if triggers != 3 || connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM search_segments) OR EXISTS(SELECT 1 FROM search_aliases)",
+            [], |row| row.get::<_, bool>(0)
+        ).map_err(|source| SearchSegmentRepositoryError::Sql { operation: "check_empty_search_tables", source })? {
+            return load();
+        }
+        execute("SAVEPOINT tao_search_load")?;
+        let result = (|| {
+            execute(&drop_sql)?;
+            let value = load()?;
+            execute(&restore_sql)?;
+            execute(
+                "UPDATE index_generations SET
+                    segments_total=(SELECT COUNT(*) FROM search_segments),
+                    aliases_total=(SELECT COUNT(*) FROM search_aliases)
+                 WHERE singleton=1;
+                 UPDATE index_generations SET derived_generation=derived_generation+segments_total+aliases_total
+                 WHERE singleton=1;
+                 INSERT OR IGNORE INTO derived_dirty_files SELECT DISTINCT file_id FROM search_segments;
+                 INSERT OR IGNORE INTO derived_dirty_files SELECT DISTINCT file_id FROM search_aliases;
+                 INSERT INTO search_segments_fts(search_segments_fts) VALUES('rebuild');"
+            )?;
+            execute("RELEASE tao_search_load")?;
+            Ok(value)
+        })();
+        if result.is_err() {
+            execute("ROLLBACK TO tao_search_load; RELEASE tao_search_load")?;
+        }
+        result
     }
 
     /// Verify a consistent read-only source snapshot. Uses memory proportional to database size.
@@ -804,6 +882,54 @@ mod tests {
 
     use super::{SearchSegmentInput, SearchSegmentQuery, SearchSegmentRepository};
     use crate::{FileRecordInput, FilesRepository, apply_initial_schema};
+
+    #[test]
+    fn bulk_load_rebuilds_fts_and_rolls_back_failed_loads() {
+        use super::SearchSegmentRepositoryError as Error;
+        let connection = Connection::open_in_memory().unwrap();
+        apply_initial_schema(&connection).unwrap();
+        FilesRepository::insert(&connection, &fixture_file()).unwrap();
+        let schema = || {
+            connection.prepare("SELECT sql FROM sqlite_schema WHERE name LIKE 'idx_search_%' OR name='search_segments_fts_ai' ORDER BY name")
+                .unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let before = schema();
+        assert_eq!(before.len(), 13);
+        let generation = crate::IndexGenerationRepository::get(&connection)
+            .unwrap()
+            .derived_generation;
+        let insert = || {
+            assert!(schema().is_empty());
+            connection.execute_batch("INSERT INTO search_segments(segment_id,surface,file_id,normalized_path,normalized_path_lc,extension,field,label,weight,payload_json,body_text) VALUES ('s','docs','file-1','alpha.md','alpha.md','md','body','body',1,'{}','example')").unwrap();
+        };
+        let failure = SearchSegmentRepository::bulk_load(&connection, || {
+            insert();
+            Err::<(), _>(Error::Sql {
+                operation: "test_failure",
+                source: rusqlite::Error::InvalidQuery,
+            })
+        });
+        assert!(failure.is_err());
+        assert_eq!(schema(), before);
+        assert_eq!(SearchSegmentRepository::count(&connection).unwrap(), 0);
+        SearchSegmentRepository::bulk_load(&connection, || {
+            insert();
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+        assert_eq!(schema(), before);
+        let state = crate::IndexGenerationRepository::get(&connection).unwrap();
+        assert_eq!(state.derived_generation, generation + 1);
+        assert_eq!(state.segments_total, 1);
+        assert_eq!(state.aliases_total, 0);
+        assert_eq!(
+            crate::IndexGenerationRepository::derived_dirty_files(&connection).unwrap(),
+            ["file-1"]
+        );
+        SearchSegmentRepository::check_integrity(&connection).unwrap();
+        assert_eq!(connection.query_row("SELECT COUNT(*) FROM search_segments_fts WHERE search_segments_fts MATCH 'example'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
 
     #[test]
     fn fts_triggers_track_segment_insert_update_and_cascade_delete() {

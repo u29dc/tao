@@ -189,12 +189,22 @@ impl LinkResolutionIndex {
         }
     }
 
+    /// Normalize an alias exactly as registration and wiki resolution do.
+    #[must_use]
+    pub fn alias_key(&self, alias: &str) -> String {
+        let normalized = normalize_path_like(alias);
+        match self.case_policy {
+            LinkCasePolicy::Sensitive => normalized,
+            LinkCasePolicy::Insensitive => normalized.to_lowercase(),
+        }
+    }
+
     /// Add explicit alias-to-path pairs. Existing file/path matches take precedence.
     /// Aliases are complete values; callers must not split spaces or commas.
     #[must_use]
     pub fn with_aliases(mut self, aliases: &[(String, String)]) -> Self {
         for (alias, path) in aliases {
-            let key = apply_case_policy(&normalize_path_like(alias), self.case_policy);
+            let key = self.alias_key(alias);
             if key.is_empty() {
                 continue;
             }

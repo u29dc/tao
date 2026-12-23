@@ -19,7 +19,7 @@ use thiserror::Error;
 use crate::{BaseTableExecutionContext, BaseTableExecutionOptions, BaseTableExecutorService};
 
 /// Current derived search corpus schema/build version.
-pub const SEARCH_CORPUS_SCHEMA_VERSION: u32 = 3;
+pub const SEARCH_CORPUS_SCHEMA_VERSION: u32 = 4;
 /// Index state key for derived search corpus schema version.
 pub const SEARCH_CORPUS_SCHEMA_VERSION_STATE_KEY: &str = "search_corpus_schema_version";
 /// Index state key for the canonical-table fingerprint used to build the corpus.
@@ -83,7 +83,7 @@ impl SearchCorpusService {
         } else {
             None
         };
-        let result = self.status_snapshot(connection);
+        let result = self.status_snapshot(connection, SEARCH_CORPUS_SCHEMA_VERSION);
         if let Some(transaction) = transaction {
             transaction
                 .commit()
@@ -97,6 +97,7 @@ impl SearchCorpusService {
     fn status_snapshot(
         &self,
         connection: &Connection,
+        expected_version: u32,
     ) -> Result<SearchCorpusStatus, SearchCorpusError> {
         let recorded_source_fingerprint = IndexStateRepository::get_by_key(
             connection,
@@ -134,7 +135,7 @@ impl SearchCorpusService {
             || generations.derived_generation != generations.published_derived_generation
             || generations.segments_total != generations.published_segments
             || generations.aliases_total != generations.published_aliases
-            || schema_version != Some(SEARCH_CORPUS_SCHEMA_VERSION)
+            || schema_version != Some(expected_version)
             || recorded_source_fingerprint.as_deref() != Some(source_fingerprint.as_str())
             || (files_total > 0 && search_segments_total == 0)
             || (files_total > 0 && search_aliases_total == 0);
@@ -148,6 +149,54 @@ impl SearchCorpusService {
             recorded_source_fingerprint,
             schema_version,
         })
+    }
+
+    /// Version 4 changes only Base projections. On a current v3 snapshot, keep
+    /// the expensive document and extracted-page postings. Any other form of
+    /// staleness falls back to the ordinary full repair.
+    pub(crate) fn upgrade_base_projections(
+        &self,
+        connection: &mut Connection,
+        case_policy: CasePolicy,
+    ) -> Result<bool, SearchCorpusError> {
+        let transaction =
+            connection
+                .transaction()
+                .map_err(|source| SearchCorpusError::BeginTransaction {
+                    source: Box::new(source),
+                })?;
+        if SEARCH_CORPUS_SCHEMA_VERSION != 4
+            || self.status_snapshot(&transaction, 3)?.search_index_stale
+        {
+            return Ok(false);
+        }
+        transaction
+            .execute_batch(
+                "DELETE FROM search_aliases WHERE surface='bases';
+             DELETE FROM search_segments WHERE surface='bases';",
+            )
+            .map_err(|source| SearchCorpusError::Sql {
+                operation: "reset_base_projections",
+                source: Box::new(source),
+            })?;
+        let bases = BasesRepository::list_with_paths(&transaction).map_err(|source| {
+            SearchCorpusError::Bases {
+                source: Box::new(source),
+            }
+        })?;
+        let mut builder = SearchCorpusBuilder::default();
+        for base in &bases {
+            builder.add_base_definition(base)?;
+            builder.add_base_rows(&transaction, base, case_policy, None)?;
+        }
+        builder.flush(&transaction)?;
+        record_search_corpus_state(&transaction, &source_fingerprint(&transaction)?)?;
+        transaction
+            .commit()
+            .map_err(|source| SearchCorpusError::CommitTransaction {
+                source: Box::new(source),
+            })?;
+        Ok(true)
     }
 
     /// Rebuild the derived search corpus from canonical index tables atomically.
@@ -268,34 +317,42 @@ impl SearchCorpusService {
                 source: Box::new(source),
             }
         })?;
-        let mut builder = SearchCorpusBuilder::default();
-        for file in &files {
-            builder.add_file(file)?;
-            if file.is_markdown {
-                builder.add_doc_file(connection, file)?;
-            } else {
-                builder.add_extracted_file(connection, file)?;
+        let load = || -> Result<_, SearchCorpusError> {
+            let mut builder = SearchCorpusBuilder::default();
+            for file in &files {
+                builder.add_file(file)?;
+                if file.is_markdown {
+                    builder.add_doc_file(connection, file)?;
+                } else {
+                    builder.add_extracted_file(connection, file)?;
+                }
+                builder.flush_if_ready(connection)?;
             }
-            builder.flush_if_ready(connection)?;
-        }
-        for property in &properties {
-            builder.add_property(property)?;
-            builder.flush_if_ready(connection)?;
-        }
-        for task in &tasks {
-            builder.add_task(task)?;
-            builder.flush_if_ready(connection)?;
-        }
-        for link in &links {
-            builder.add_link(link, &file_by_id)?;
-            builder.flush_if_ready(connection)?;
-        }
-        for base in &bases {
-            builder.add_base_definition(base)?;
-            builder.add_base_rows(connection, base, case_policy, None)?;
-        }
+            for property in &properties {
+                builder.add_property(property)?;
+                builder.flush_if_ready(connection)?;
+            }
+            for task in &tasks {
+                builder.add_task(task)?;
+                builder.flush_if_ready(connection)?;
+            }
+            for link in &links {
+                builder.add_link(link, &file_by_id)?;
+                builder.flush_if_ready(connection)?;
+            }
+            for base in &bases {
+                builder.add_base_definition(base)?;
+                builder.add_base_rows(connection, base, case_policy, None)?;
+            }
 
-        builder.flush(connection)?;
+            builder.flush(connection)?;
+            Ok(builder)
+        };
+        let builder = if files.len() >= 512 {
+            SearchSegmentRepository::bulk_load(connection, load)?
+        } else {
+            load()?
+        };
         let source_fingerprint = source_fingerprint(connection)?;
         record_search_corpus_state(connection, &source_fingerprint)?;
 
@@ -475,6 +532,10 @@ impl SearchCorpusService {
     }
 }
 
+// This lookup runs once per affected file. Without the file-id index, SQLite can
+// choose the surface index and visit the entire file inventory for each lookup.
+const PREVIOUS_FILE_PATHS_SQL: &str = "SELECT normalized_path FROM search_segments INDEXED BY idx_search_segments_file WHERE file_id=?1 AND surface='files'";
+
 /// Current and previously projected paths cover renames without trusting only the new location.
 struct BaseRefreshScope {
     file_ids: BTreeSet<String>,
@@ -498,9 +559,7 @@ impl BaseRefreshScope {
             .map(|file| (file.file_id.as_str(), file.normalized_path.as_str()))
             .collect::<HashMap<_, _>>();
         let mut statement = connection
-            .prepare(
-                "SELECT normalized_path FROM search_segments WHERE file_id=?1 AND surface='files'",
-            )
+            .prepare(PREVIOUS_FILE_PATHS_SQL)
             .map_err(|source| SearchCorpusError::Sql {
                 operation: "prepare_previous_source_paths",
                 source: Box::new(source),
@@ -1559,4 +1618,50 @@ pub enum SearchCorpusError {
         #[source]
         source: Box<std::time::SystemTimeError>,
     },
+}
+
+impl From<tao_sdk_storage::SearchSegmentRepositoryError> for SearchCorpusError {
+    fn from(source: tao_sdk_storage::SearchSegmentRepositoryError) -> Self {
+        Self::SearchSegments {
+            source: Box::new(source),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previous_file_paths_use_the_file_index_and_repair_it_if_missing() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        tao_sdk_storage::run_migrations(&mut connection).unwrap();
+        let corpus = SearchCorpusService;
+        corpus
+            .rebuild_atomic(&mut connection, CasePolicy::Sensitive)
+            .unwrap();
+
+        assert!(!corpus.status(&connection).unwrap().search_index_stale);
+        connection
+            .execute("DROP INDEX idx_search_segments_file", [])
+            .unwrap();
+        assert!(corpus.status(&connection).unwrap().search_index_stale);
+
+        corpus
+            .refresh_files_atomic(&mut connection, &[], CasePolicy::Sensitive)
+            .unwrap();
+        assert!(!corpus.status(&connection).unwrap().search_index_stale);
+
+        let plan: String = connection
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {PREVIOUS_FILE_PATHS_SQL}"),
+                ["file-id"],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("idx_search_segments_file") && plan.contains("file_id=?"),
+            "{plan}"
+        );
+    }
 }

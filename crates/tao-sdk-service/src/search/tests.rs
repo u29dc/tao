@@ -415,6 +415,99 @@ fn zero_matches_still_reports_pending_scoped_content_coverage() {
 }
 
 #[test]
+fn extension_filtered_coverage_deduplicates_inventory_within_case_insensitive_scope() {
+    let mut c = database();
+    c.execute_batch(
+        r#"
+INSERT INTO files(file_id,normalized_path,match_key,absolute_path,size_bytes,modified_unix_ms,hash_blake3,is_markdown)
+VALUES
+ ('report','Assets/Report.PDF','assets/report.pdf','/unavailable/Assets/Report.PDF',1,1,'r1',0),
+ ('notice','Assets/Notice.TXT','assets/notice.txt','/unavailable/Assets/Notice.TXT',1,1,'r1',0),
+ ('image','Assets/Render.png','assets/render.png','/unavailable/Assets/Render.png',1,1,'r1',0),
+ ('outside','AssetsMore/Other.pdf','assetsmore/other.pdf','/unavailable/AssetsMore/Other.pdf',1,1,'r1',0);
+
+INSERT INTO content_documents(file_id,format,file_group,observed_size,observed_modified_ms,
+ desired_revision,served_revision,served_extractor_identity,extractor_identity,coverage)
+VALUES('notice','txt','text',1,1,'r1','r1','v1','v1','complete');
+"#,
+    )
+    .unwrap();
+    tao_sdk_storage::IndexStateRepository::upsert(
+        &c,
+        &tao_sdk_storage::IndexStateRecordInput {
+            key: "index_case_policy".into(),
+            value_json: "insensitive".into(),
+        },
+    )
+    .unwrap();
+    crate::SearchCorpusService
+        .rebuild_atomic(&mut c, CasePolicy::Insensitive)
+        .unwrap();
+    c.execute(
+        r#"
+INSERT INTO search_segments(segment_id,surface,file_id,normalized_path,normalized_path_lc,
+ extension,field,label,weight,payload_json)
+SELECT 'duplicate-report-inventory',surface,file_id,normalized_path,normalized_path_lc,
+ extension,field,label,weight,payload_json
+FROM search_segments WHERE file_id='report' AND surface='files'
+"#,
+        [],
+    )
+    .unwrap();
+    let mut req = request(Some("nonexistent"), None, 10);
+    req.kind = SearchKind::Docs;
+    req.scope = Some("aSSeTs".into());
+    req.extensions = vec![".pDf, TXT".into(), "pdf".into()];
+
+    let result = VaultSearchService.search_current(&c, req).unwrap();
+    assert_eq!(result.total, 0);
+    assert!(result.docs.is_empty());
+    let coverage = result.content_coverage;
+    assert_eq!(coverage.total_files, 2);
+    assert_eq!(coverage.searchable_files, 1);
+    assert_eq!(coverage.extracted_files, 1);
+    assert_eq!(coverage.pending_files, 1);
+    assert_eq!(coverage.unsupported_files, 0);
+    assert!(!coverage.complete);
+}
+
+#[test]
+fn extension_filtered_coverage_bounds_inventory_work() {
+    let c = database();
+    c.execute_batch(
+        r#"
+WITH RECURSIVE fixture(i) AS (
+ SELECT 1 UNION ALL SELECT i+1 FROM fixture WHERE i<4096
+), paths AS (
+ SELECT printf('assets/file-%05d.%s',i,CASE WHEN i%256=0 THEN 'pdf' ELSE 'png' END) AS path
+ FROM fixture
+)
+INSERT INTO files(file_id,normalized_path,match_key,absolute_path,size_bytes,modified_unix_ms,hash_blake3,is_markdown)
+SELECT path,path,path,'/unavailable/'||path,1,1,'r1',0 FROM paths;
+
+INSERT INTO search_segments(segment_id,surface,file_id,normalized_path,normalized_path_lc,
+ extension,field,label,weight,payload_json)
+SELECT file_id,'files',file_id,normalized_path,match_key,
+ substr(normalized_path,-3),'file','fixture',1,'{}' FROM files;
+"#,
+    )
+    .unwrap();
+
+    let (sql, params) =
+        super::coverage::coverage_query(None, false, &HashSet::from(["pdf".into()]));
+    let mut statement = c.prepare(&sql).unwrap();
+    let total: u64 = statement
+        .query_row(params_from_iter(params.iter()), |row| row.get(0))
+        .unwrap();
+    assert_eq!(total, 16);
+    let steps = statement.get_status(rusqlite::StatementStatus::VmStep);
+    assert!(
+        steps < 400_000,
+        "extension-filtered coverage used {steps} SQLite VM steps"
+    );
+}
+
+#[test]
 fn unrelated_partial_refresh_cannot_publish_over_derived_damage() {
     let mut c = database();
     doc(&c, "a.md", "alpha", "alpha");

@@ -530,3 +530,215 @@ fn over_budget_base_is_quarantined_while_canonical_index_stays_healthy() {
         501
     );
 }
+
+#[test]
+fn obsidian_project_views_compose_root_and_recursive_view_filters() {
+    let mut notes = (0..61)
+        .map(|index| {
+            let status = match index {
+                0..=32 => "active",
+                33..=50 => "completed",
+                _ => "archived",
+            };
+            let confidentiality = if index == 0 { "restricted" } else { "internal" };
+            (
+                format!("2000-PROJECTS/project-{index:02}.md"),
+                format!(
+                    "---\ntype: project\nstatus: {status}\nconfidentiality: {confidentiality}\n---\n# Project\n"
+                ),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (path, kind) in [
+        ("2000-PROJECTS/project-00/nested.md", "project"),
+        ("other/project.md", "project"),
+        ("2000-PROJECTS/index.md", "index"),
+    ] {
+        notes.push((
+            path.to_string(),
+            format!("---\ntype: {kind}\nstatus: archived\nconfidentiality: restricted\n---\n"),
+        ));
+    }
+    let input = notes
+        .iter()
+        .map(|(path, body)| (path.as_str(), body.as_str()))
+        .collect::<Vec<_>>();
+    let (_temp, connection) = ingest(&input);
+    let document = parse_base_document(
+        r#"
+filters:
+  and:
+    - file.inFolder("2000-PROJECTS")
+    - file.folder == "2000-PROJECTS"
+    - type == "project"
+views:
+  - type: table
+    name: Active
+    filters:
+      and:
+        - status != "completed"
+        - status != "archived"
+    order: [file.name]
+  - type: table
+    name: All Projects
+    order: [file.name, status]
+  - type: table
+    name: Historical
+    filters:
+      or:
+        - status == "completed"
+        - status == "archived"
+    order: [file.name]
+  - type: table
+    name: Restricted
+    filters: 'confidentiality == "restricted"'
+    order: [file.name]
+  - type: table
+    name: Nested
+    filters:
+      and:
+        - not:
+            - status == "archived"
+            - file.inFolder("other")
+        - or:
+            - and:
+                - status == "completed"
+                - file.inFolder("2000-PROJECTS")
+            - confidentiality == "restricted"
+    order: [file.name]
+"#,
+    )
+    .unwrap();
+    let round_tripped = serde_json::to_string(&document).unwrap();
+    let document = tao_sdk_bases::decode_base_config_json(&round_tripped).unwrap();
+    let registry = BaseViewRegistry::from_document(&document).unwrap();
+
+    for (name, expected, first) in [
+        ("Active", 33, "project-00"),
+        ("All Projects", 61, "project-00"),
+        ("Historical", 28, "project-33"),
+        ("Restricted", 1, "project-00"),
+        ("Nested", 19, "project-00"),
+    ] {
+        let plan = BaseTableQueryPlanner
+            .compile(
+                &registry,
+                &TableQueryPlanRequest {
+                    view_name: name.into(),
+                    page: 1,
+                    page_size: 64,
+                },
+            )
+            .unwrap();
+        let page = BaseTableExecutorService
+            .execute_with_options(&connection, &plan, options())
+            .unwrap();
+        assert_eq!(page.total, expected, "{name}");
+        assert_eq!(page.rows.len() as u64, expected, "{name}");
+        assert_eq!(page.rows[0].values["title"], first, "{name}");
+    }
+}
+
+#[test]
+fn obsidian_group_by_keeps_note_rows_and_sorts_within_groups() {
+    for (folder, property, kind) in [
+        ("1000-RELATIONS/1100-COMPANIES", "company_type", "company"),
+        ("1000-RELATIONS/1200-CONTACTS", "contact_type", "contact"),
+    ] {
+        let notes = [
+            ("alpha", Some("two")),
+            ("beta", Some("one")),
+            ("gamma", Some("two")),
+            ("missing", None),
+        ]
+        .map(|(name, group)| {
+            let group = group.map_or_else(String::new, |value| format!("{property}: {value}\n"));
+            (
+                format!("{folder}/{name}.md"),
+                format!("---\ntype: {kind}\n{group}---\n# {name}\n"),
+            )
+        });
+        let input = notes
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect::<Vec<_>>();
+        let (_temp, connection) = ingest(&input);
+
+        for (direction, expected_values, expected_titles) in [
+            (
+                "ASC",
+                [Value::Null, json!("one"), json!("two")],
+                ["missing", "beta", "gamma", "alpha"],
+            ),
+            (
+                "DESC",
+                [Value::Null, json!("two"), json!("one")],
+                ["missing", "gamma", "alpha", "beta"],
+            ),
+        ] {
+            let yaml = format!(
+                r#"
+filters:
+  and:
+    - file.inFolder("{folder}")
+    - type == "{kind}"
+views:
+  - type: table
+    name: Test
+    groupBy:
+      property: {property}
+      direction: {direction}
+    order: [file.name]
+    sort:
+      - property: file.name
+        direction: DESC
+"#
+            );
+            let plan = plan(&yaml);
+            assert!(plan.group_by.is_empty());
+            assert!(plan.required_property_keys.contains(&property.to_string()));
+            let page = BaseTableExecutorService
+                .execute_with_options(&connection, &plan, options())
+                .unwrap();
+            assert_eq!(page.total, 4);
+            assert!(page.rows.iter().all(|row| !row.file_path.is_empty()));
+            let titles = page
+                .rows
+                .iter()
+                .map(|row| row.values["title"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(titles, expected_titles);
+            let grouping = page.grouping.unwrap();
+            assert_eq!(grouping.group_by, [property]);
+            assert!(grouping.aggregate_aliases.is_empty());
+            let group_rows = grouping.row_groups.unwrap();
+            assert_eq!(
+                group_rows
+                    .iter()
+                    .map(|group| &group.value)
+                    .collect::<Vec<_>>(),
+                expected_values.iter().collect::<Vec<_>>(),
+            );
+            assert_eq!(group_rows[0].first_row, 0);
+            assert_eq!(group_rows[0].row_count, 1);
+            assert_eq!(
+                group_rows
+                    .iter()
+                    .map(|group| group.row_count)
+                    .sum::<usize>(),
+                4
+            );
+
+            let mut paged = plan;
+            paged.offset = 2;
+            paged.limit = 1;
+            let page = BaseTableExecutorService
+                .execute_with_options(&connection, &paged, options())
+                .unwrap();
+            let group = page.grouping.unwrap().row_groups.unwrap().pop().unwrap();
+            assert_eq!(group.value, "two");
+            assert_eq!((group.first_row, group.row_count), (0, 1));
+            assert_eq!(page.total, 4);
+        }
+    }
+}

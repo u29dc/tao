@@ -268,16 +268,26 @@ fn failed_derived_publication_rolls_back_all_logical_batches() {
     let temp = tempdir().unwrap();
     let root = temp.path();
     let mut db = database();
-    for name in ["a.md", "b.md"] {
-        fs::write(root.join(name), "# Before").unwrap();
-    }
+    fs::write(
+        root.join("a.md"),
+        "# Before
+[[b#Before]]
+[[missing]]",
+    )
+    .unwrap();
+    fs::write(root.join("b.md"), "# Before").unwrap();
     reindex(root, &mut db);
     let generation = IndexGenerationRepository::get(&db).unwrap();
-    let before = DocumentsRepository::list_all(&db).unwrap();
+    let before = semantic_projection(&db);
     db.execute_batch("CREATE TRIGGER fail_publication BEFORE INSERT ON search_segments BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
-    for name in ["a.md", "b.md"] {
-        fs::write(root.join(name), "# After").unwrap();
-    }
+    fs::write(
+        root.join("a.md"),
+        "# After
+[[b#Before]]
+[[a]]",
+    )
+    .unwrap();
+    fs::write(root.join("b.md"), "# After").unwrap();
     assert!(
         CoalescedBatchIndexService::default()
             .apply_coalesced(
@@ -289,8 +299,12 @@ fn failed_derived_publication_rolls_back_all_logical_batches() {
             )
             .is_err()
     );
-    assert_eq!(DocumentsRepository::list_all(&db).unwrap(), before);
+    assert_eq!(semantic_projection(&db), before);
     assert_eq!(IndexGenerationRepository::get(&db).unwrap(), generation);
+    tao_sdk_storage::SearchSegmentRepository::check_integrity(&db).unwrap();
+    db.execute_batch("DROP TRIGGER fail_publication").unwrap();
+    reindex(root, &mut db);
+    assert_fresh_full_equivalence(root, &db, "retry after failed graph publication");
 }
 
 #[test]
@@ -569,6 +583,282 @@ fn assert_fresh_full_equivalence(root: &Path, incremental: &Connection, phase: &
             .search_index_stale
     );
     tao_sdk_storage::SearchSegmentRepository::check_integrity(incremental).unwrap();
+}
+
+#[test]
+fn alias_candidates_refresh_even_when_the_winning_file_does_not_change() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let mut db = database();
+    fs::write(root.join("origin.md"), "[[Shared Topic]]").unwrap();
+    let aliased = "---\naliases: ['Shared Topic']\n---\n# Note";
+    fs::write(root.join("a.md"), aliased).unwrap();
+    for (body, expected) in [
+        (aliased, r#"["a.md","b.md"]"#),
+        ("# Another", r#"["a.md"]"#),
+        (aliased, r#"["a.md","b.md"]"#),
+    ] {
+        fs::write(root.join("b.md"), body).unwrap();
+        reindex(root, &mut db);
+        let links = LinksRepository::list_all_with_paths(&db).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].resolved_path.as_deref(), Some("a.md"));
+        let evidence = LinkEvidenceRepository::get_by_link_id(&db, &links[0].link_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(evidence.candidates_json, expected);
+    }
+}
+
+#[test]
+fn graph_publication_keeps_unchanged_edges_and_reconciles_evidence() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let mut db = database();
+    for folder in ["archive", "z"] {
+        fs::create_dir(root.join(folder)).unwrap();
+    }
+    fs::write(
+        root.join("origin.md"),
+        "# Origin\n[[Topic#Keep]]\n[[No note]]",
+    )
+    .unwrap();
+    fs::write(root.join("alias.md"), "---\naliases: [Topic]\n---\n# Keep").unwrap();
+    reindex(root, &mut db);
+
+    let link = |connection: &Connection, target: &str| {
+        LinksRepository::list_all_with_paths(connection)
+            .unwrap()
+            .into_iter()
+            .find(|link| link.source_path == "origin.md" && link.raw_target == target)
+            .unwrap()
+    };
+    let original = link(&db, "Topic");
+    let obsolete = link(&db, "No note");
+    let evidence = |connection: &Connection| {
+        LinkEvidenceRepository::get_by_link_id(connection, &original.link_id)
+            .unwrap()
+            .unwrap()
+    };
+    let initial = evidence(&db);
+    assert_eq!(original.resolved_path.as_deref(), Some("alias.md"));
+    assert_eq!(initial.resolution_rule, "alias");
+    assert_eq!(initial.fragment_status, "resolved");
+
+    db.execute_batch(
+        "CREATE TEMP TABLE graph_writes (table_name TEXT, operation TEXT, link_id TEXT)",
+    )
+    .unwrap();
+    for table in ["links", "link_evidence"] {
+        for (operation, row) in [("INSERT", "new"), ("UPDATE", "new"), ("DELETE", "old")] {
+            db.execute_batch(&format!(
+                "CREATE TEMP TRIGGER record_{table}_{operation} AFTER {operation} ON main.{table}
+                 BEGIN INSERT INTO graph_writes VALUES('{table}', '{operation}', {row}.link_id); END;"
+            ))
+            .unwrap();
+        }
+    }
+
+    fs::write(root.join("unrelated.txt"), "new inventory").unwrap();
+    reindex(root, &mut db);
+    let graph_writes: u64 = db
+        .query_row("SELECT COUNT(*) FROM graph_writes", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(graph_writes, 0);
+    assert_eq!(evidence(&db), initial);
+
+    fs::write(root.join("archive/Topic.md"), "# Keep").unwrap();
+    reindex(root, &mut db);
+    let direct = evidence(&db);
+    let retargeted = link(&db, "Topic");
+    assert_eq!(retargeted.link_id, original.link_id);
+    assert_eq!(
+        retargeted.resolved_path.as_deref(),
+        Some("archive/Topic.md")
+    );
+    assert_eq!(direct.resolution_rule, "wiki_discovery");
+    assert_eq!(direct.candidates_json, r#"["archive/Topic.md"]"#);
+
+    fs::write(root.join("z/Topic.md"), "# Keep").unwrap();
+    reindex(root, &mut db);
+    assert_eq!(link(&db, "Topic"), retargeted);
+    assert_eq!(
+        evidence(&db).candidates_json,
+        r#"["archive/Topic.md","z/Topic.md"]"#
+    );
+
+    fs::write(root.join("archive/Topic.md"), "# Renamed heading").unwrap();
+    fs::write(
+        root.join("origin.md"),
+        "# Origin\n\n[[Topic#Keep]]\n[[alias]]",
+    )
+    .unwrap();
+    reindex(root, &mut db);
+    let final_evidence = evidence(&db);
+    assert_eq!(final_evidence.fragment_status, "bad_anchor");
+    assert_eq!(final_evidence.line, initial.line + 1);
+    assert_eq!(final_evidence.source_start, initial.source_start + 1);
+    assert_eq!(
+        link(&db, "alias").resolved_path.as_deref(),
+        Some("alias.md")
+    );
+    assert!(
+        LinkEvidenceRepository::get_by_link_id(&db, &obsolete.link_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        LinksRepository::list_all_with_paths(&db)
+            .unwrap()
+            .iter()
+            .all(|link| link.link_id != obsolete.link_id)
+    );
+    assert_fresh_full_equivalence(
+        root,
+        &db,
+        "graph target, fragment, rule, candidates and spans",
+    );
+}
+
+#[test]
+fn graph_publication_preserves_validated_pdf_page_evidence() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let mut db = database();
+    fs::write(root.join("origin.md"), "# Origin\n[[manual.pdf#page=2]]").unwrap();
+    fs::write(root.join("manual.pdf"), b"%PDF-1.4\nmock page capture").unwrap();
+    reindex(root, &mut db);
+    let edge = &LinksRepository::list_all_with_paths(&db).unwrap()[0];
+    let pdf_id = edge.resolved_file_id.as_ref().unwrap();
+    db.execute(
+        "UPDATE content_documents SET coverage='complete', served_revision=desired_revision,
+         served_extractor_identity=extractor_identity, metadata_json=?2
+         WHERE file_id=?1",
+        params![pdf_id, r#"{"page_count":3}"#],
+    )
+    .unwrap();
+    crate::revalidate_pdf_page_links(&db, pdf_id, Some(3)).unwrap();
+    crate::SearchCorpusService
+        .rebuild_atomic(&mut db, CasePolicy::Sensitive)
+        .unwrap();
+    let evidence = |connection: &Connection| {
+        LinkEvidenceRepository::get_by_link_id(connection, &edge.link_id)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(evidence(&db).fragment_status, "resolved");
+    db.execute_batch(
+        "CREATE TEMP TRIGGER forbid_page_evidence_update AFTER UPDATE ON main.link_evidence
+         BEGIN SELECT RAISE(ABORT,'unchanged page evidence written'); END;",
+    )
+    .unwrap();
+    fs::write(root.join("new.txt"), "new inventory").unwrap();
+    CoalescedBatchIndexService::default()
+        .apply_coalesced(
+            root,
+            &mut db,
+            &[PathBuf::from("new.txt")],
+            128,
+            CasePolicy::Sensitive,
+        )
+        .unwrap();
+    assert_eq!(evidence(&db).fragment_status, "resolved");
+}
+
+#[test]
+fn v3_upgrade_reprojects_only_bases_and_rejects_unrelated_damage() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let mut db = database();
+    fs::write(root.join("example.md"), "# Example").unwrap();
+    fs::write(
+        root.join("view.base"),
+        "views:\n - name: Files\n   columns: [path]\n",
+    )
+    .unwrap();
+    reindex(root, &mut db);
+    let mark_old = "UPDATE index_state SET value_json='3' WHERE key='search_corpus_schema_version'";
+    db.execute(mark_old, []).unwrap();
+    db.execute_batch(
+        "CREATE TEMP TRIGGER keep_non_base BEFORE DELETE ON main.search_segments
+         WHEN old.surface<>'bases' BEGIN SELECT RAISE(ABORT,'non-base deleted'); END;",
+    )
+    .unwrap();
+    assert_eq!(
+        reindex(root, &mut db).search_corpus_refresh,
+        SearchCorpusRefreshMode::Partial
+    );
+    assert_fresh_full_equivalence(root, &db, "upgrade");
+    db.execute_batch(
+        "DROP TRIGGER keep_non_base; DELETE FROM search_segments WHERE surface='docs'",
+    )
+    .unwrap();
+    db.execute(mark_old, []).unwrap();
+    assert_eq!(
+        reindex(root, &mut db).search_corpus_refresh,
+        SearchCorpusRefreshMode::Full
+    );
+    assert_fresh_full_equivalence(root, &db, "damaged old corpus");
+}
+
+#[test]
+fn inventory_and_base_changes_publish_scoped_corpus_with_full_parity() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let mut db = database();
+    for folder in ["left", "right"] {
+        fs::create_dir(root.join(folder)).unwrap();
+    }
+    fs::write(root.join("left/anchor.md"), "# Left\n[[new#Section]]").unwrap();
+    fs::write(root.join("right/separate.md"), "# Unrelated").unwrap();
+    let base = root.join("projects.base");
+    fs::write(
+        &base,
+        "views:\n - name: Left\n   source: left\n   columns: [path]\n",
+    )
+    .unwrap();
+    reindex(root, &mut db);
+    db.execute_batch(
+        "CREATE TEMP TRIGGER protect_unrelated_doc BEFORE DELETE ON main.search_segments
+         WHEN old.surface='docs' AND old.normalized_path='right/separate.md'
+         BEGIN SELECT RAISE(ABORT,'unrelated document republished'); END;",
+    )
+    .unwrap();
+
+    let apply = |connection: &mut Connection, paths: &[&str]| {
+        let paths = paths.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let result = CoalescedBatchIndexService::default()
+            .apply_coalesced(root, connection, &paths, 128, CasePolicy::Sensitive)
+            .unwrap();
+        assert_eq!(
+            result.search_corpus_refresh,
+            SearchCorpusRefreshMode::Partial
+        );
+    };
+
+    fs::write(root.join("left/new.md"), "# Section").unwrap();
+    apply(&mut db, &["left/new.md"]);
+    assert_fresh_full_equivalence(root, &db, "target add and Base member add");
+
+    fs::rename(root.join("left/new.md"), root.join("right/new.md")).unwrap();
+    apply(&mut db, &["left/new.md", "right/new.md"]);
+    assert_fresh_full_equivalence(root, &db, "graph target and Base member rename");
+
+    fs::write(
+        &base,
+        "views:\n - name: Right\n   source: right\n   columns: [path]\n",
+    )
+    .unwrap();
+    apply(&mut db, &["projects.base"]);
+    assert_fresh_full_equivalence(root, &db, "Base definition changes scope and view");
+
+    fs::remove_file(root.join("right/new.md")).unwrap();
+    apply(&mut db, &["right/new.md"]);
+    assert_fresh_full_equivalence(root, &db, "target and Base member removal");
+
+    fs::remove_file(&base).unwrap();
+    apply(&mut db, &["projects.base"]);
+    assert_fresh_full_equivalence(root, &db, "Base and its member projections removed");
 }
 
 #[test]

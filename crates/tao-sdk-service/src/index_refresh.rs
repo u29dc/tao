@@ -263,11 +263,19 @@ impl IndexRefreshService {
         })?;
 
         if status.search_index_stale {
-            SearchCorpusService
-                .rebuild_atomic(connection, case_policy)
-                .map_err(|source| IndexRefreshError::SearchCorpus {
-                    source: Box::new(source),
-                })?;
+            let partial = status.schema_version == Some(3)
+                && SearchCorpusService
+                    .upgrade_base_projections(connection, case_policy)
+                    .map_err(|source| IndexRefreshError::SearchCorpus {
+                        source: Box::new(source),
+                    })?;
+            if !partial {
+                SearchCorpusService
+                    .rebuild_atomic(connection, case_policy)
+                    .map_err(|source| IndexRefreshError::SearchCorpus {
+                        source: Box::new(source),
+                    })?;
+            }
             return Ok(IndexRefreshOutcome {
                 mode: IndexRefreshMode::CorpusOnly,
                 reason: None,
@@ -276,7 +284,11 @@ impl IndexRefreshService {
                 upserted_files: 0,
                 removed_files: 0,
                 search_segments_rebuilt: true,
-                search_corpus_refresh: SearchCorpusRefreshMode::Full,
+                search_corpus_refresh: if partial {
+                    SearchCorpusRefreshMode::Partial
+                } else {
+                    SearchCorpusRefreshMode::Full
+                },
             });
         }
 

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use thiserror::Error;
 
-use crate::ast::{BaseAggregateOp, BaseDocument, BaseViewKind};
+use crate::ast::{BaseAggregateOp, BaseDocument, BaseFilterExpression, BaseViewKind};
 use crate::evaluator::validate_filter_operand;
 use crate::parser::{BaseParseError, parse_base_document};
 
@@ -113,7 +113,16 @@ pub fn validate_base_document(document: &BaseDocument) -> Vec<BaseDiagnostic> {
         }
 
         let field = format!("views[{view_index}]");
-        for filter in &view.filters {
+        let filters = view
+            .filters
+            .iter()
+            .chain(
+                view.filter_expression
+                    .iter()
+                    .flat_map(BaseFilterExpression::clauses),
+            )
+            .collect::<Vec<_>>();
+        for filter in &filters {
             if let Err(error) = validate_filter_operand(filter.op, &filter.value) {
                 diagnostics.push(semantic_error(
                     &format!("{field}.filters"),
@@ -121,13 +130,13 @@ pub fn validate_base_document(document: &BaseDocument) -> Vec<BaseDiagnostic> {
                 ));
             }
         }
-        for key in view
-            .filters
+        for key in filters
             .iter()
             .map(|f| f.key.as_str())
             .chain(view.columns.iter().map(|c| c.key.as_str()))
             .chain(view.sorts.iter().map(|s| s.key.as_str()))
             .chain(view.group_by.iter().map(String::as_str))
+            .chain(view.row_group_by.iter().map(|group| group.key.as_str()))
             .chain(view.aggregates.iter().filter_map(|a| a.key.as_deref()))
             .chain(view.relations.iter().map(|r| r.key.as_str()))
             .chain(view.rollups.iter().map(|r| r.target_key.as_str()))
@@ -237,6 +246,12 @@ pub fn validate_base_document(document: &BaseDocument) -> Vec<BaseDiagnostic> {
             }
         }
         if !view.group_by.is_empty() || !view.aggregates.is_empty() {
+            if view.row_group_by.is_some() {
+                diagnostics.push(semantic_error(
+                    &format!("{field}.groupBy"),
+                    "Obsidian row grouping cannot be combined with aggregate grouping",
+                ));
+            }
             let aggregate_aliases = view
                 .aggregates
                 .iter()
@@ -255,7 +270,7 @@ pub fn validate_base_document(document: &BaseDocument) -> Vec<BaseDiagnostic> {
                     ));
                 }
             }
-            for filter in &view.filters {
+            for filter in &filters {
                 if aggregate_aliases.contains(filter.key.as_str()) {
                     diagnostics.push(semantic_error(
                         &format!("{field}.filters"),
@@ -339,7 +354,7 @@ fn parse_error_field(error: &BaseParseError) -> Option<String> {
         | BaseParseError::JsonConversion { field, .. } => Some(field.clone()),
         BaseParseError::MissingViews => Some("views".to_string()),
         BaseParseError::InvalidViewEntry { view_index } => Some(format!("views[{view_index}]")),
-        BaseParseError::UnsupportedRootFilter { .. } => Some("filters.and".to_string()),
+        BaseParseError::UnsupportedRootFilter { .. } => Some("filters".to_string()),
         BaseParseError::EmptyInput
         | BaseParseError::DeserializeYaml { .. }
         | BaseParseError::RootMustBeMapping => None,
@@ -361,7 +376,7 @@ mod semantic_tests {
     #[test]
     fn unsupported_filters_and_execution_fields_never_validate_cleanly() {
         for yaml in [
-            "filters:\n  or: ['note.status == active']\nviews: [table]",
+            "filters:\n  or: 'note.status == active'\nviews: [table]",
             "filters:\n  and: []\n  not: []\nviews: [table]",
             "formulas: {total: '1+2'}\nviews: [table]",
             "views:\n - name: Test\n   columns: [path]\n   limit: 2",

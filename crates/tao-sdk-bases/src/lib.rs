@@ -10,9 +10,9 @@ pub mod validation;
 
 pub use ast::{
     BaseAggregateOp, BaseAggregateSpec, BaseColumnConfig, BaseDocument, BaseFilterClause,
-    BaseFilterOp, BaseNullOrder, BaseRelationSpec, BaseRollupOp, BaseRollupSpec, BaseSortClause,
-    BaseSortDirection, BaseViewDefinition, BaseViewKind, BaseViewRegistryEntry, TableQueryPlan,
-    TableQueryPlanRequest,
+    BaseFilterExpression, BaseFilterOp, BaseNullOrder, BaseRelationSpec, BaseRollupOp,
+    BaseRollupSpec, BaseSortClause, BaseSortDirection, BaseViewDefinition, BaseViewKind,
+    BaseViewRegistryEntry, TableQueryPlan, TableQueryPlanRequest,
 };
 pub use evaluator::{
     BaseEvalError, compare_json_values, compare_optional_json_values, compare_predicate_values,

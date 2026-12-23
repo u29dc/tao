@@ -28,6 +28,7 @@ pub use worker::{ContentCapabilities, content_capabilities};
 
 const MAX_TEXT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
+const FOREGROUND_PDF_LIMIT: usize = 32;
 const MAX_SPOOL_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_SEGMENT_BYTES: usize = 256 * 1024;
@@ -170,11 +171,20 @@ pub fn classify_content(path: &str) -> (String, String) {
     (format, group.to_string())
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ContentIndexService;
-impl ContentIndexService {
+/// Resolve tools once per pass. A later pass must observe upgrades and PATH changes.
+#[derive(Default)]
+pub(crate) struct ContentPass {
+    pdf_identity: std::cell::OnceCell<String>,
+    staged_pdfs: usize,
+}
+
+impl ContentPass {
+    fn pdf_identity(&self) -> &str {
+        self.pdf_identity.get_or_init(worker::extractor_identity)
+    }
+
     /// Detect extractor configuration changes without opening source asset bytes.
-    pub fn needs_refresh(
+    pub(crate) fn needs_refresh(
         &self,
         connection: &Connection,
         file_id: &str,
@@ -188,29 +198,18 @@ impl ContentIndexService {
             return Ok(true);
         };
         let expected = if format == "txt" {
-            TXT_EXTRACTOR.to_string()
+            TXT_EXTRACTOR
         } else {
-            worker::extractor_identity()
+            self.pdf_identity()
         };
         Ok(document.extractor_identity != expected
             || document.coverage == "stale"
             || document.availability == "unavailable")
     }
 
-    /// Capture only changed supported content. PDF bytes stream directly to bounded disk.
-    pub fn prepare(
-        &self,
-        connection: &Connection,
-        vault_root: &Path,
-        spool_root: &Path,
-        files: &[FileRecordInput],
-    ) -> Result<PreparedContentBatch, ContentError> {
-        self.prepare_with_captures(connection, vault_root, spool_root, files, &HashMap::new())
-    }
-
     /// Reuse source captures supplied by verified reconciliation.
-    pub fn prepare_with_captures(
-        &self,
+    pub(crate) fn prepare_with_captures(
+        &mut self,
         connection: &Connection,
         vault_root: &Path,
         spool_root: &Path,
@@ -231,7 +230,7 @@ impl ContentIndexService {
             let extractor = if format == "txt" {
                 TXT_EXTRACTOR.to_string()
             } else if format == "pdf" {
-                worker::extractor_identity()
+                self.pdf_identity().to_owned()
             } else {
                 "inventory-v1".to_string()
             };
@@ -319,6 +318,32 @@ impl ContentIndexService {
                         job: None,
                     })
                 } else {
+                    // Defer new PDFs to the persistent queue instead of blocking
+                    // publication on thousands of synchronous writes. Preserve
+                    // previously served revisions and already verified captures.
+                    if self.staged_pdfs >= FOREGROUND_PDF_LIMIT
+                        && previous.is_none()
+                        && file.size_bytes <= MAX_PDF_BYTES
+                        && !captures.contains_key(&file.normalized_path)
+                    {
+                        // Keep invalid input diagnostics immediate even when staging
+                        // is full. The worker revalidates before computing a digest.
+                        let mut signature = [0; 5];
+                        let mut source = open_source(&path)?;
+                        if let Err(error) = source.read_exact(&mut signature)
+                            && error.kind() != std::io::ErrorKind::UnexpectedEof
+                        {
+                            return Err(error.into());
+                        }
+                        if &signature != b"%PDF-" {
+                            return Err(ContentError::Invalid(
+                                ".pdf signature does not identify a PDF".to_string(),
+                            ));
+                        }
+                        return Err(ContentError::Quota(
+                            "foreground PDF batch full; capture deferred to worker".to_string(),
+                        ));
+                    }
                     ensure_spool(spool_root)?;
                     let (revision, spool_name, size, modified) =
                         if let Some(capture) = captures.get(&file.normalized_path) {
@@ -332,6 +357,7 @@ impl ContentIndexService {
                         } else {
                             capture_pdf(&path, spool_root)?
                         };
+                    self.staged_pdfs += 1;
                     document.observed_size = size;
                     document.observed_modified_ms = modified;
                     document.desired_revision = revision.clone();
@@ -387,6 +413,44 @@ impl ContentIndexService {
             }
         }
         Ok(batch)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ContentIndexService;
+impl ContentIndexService {
+    /// Detect extractor configuration changes without opening source asset bytes.
+    pub fn needs_refresh(
+        &self,
+        connection: &Connection,
+        file_id: &str,
+        path: &str,
+    ) -> Result<bool, ContentError> {
+        ContentPass::default().needs_refresh(connection, file_id, path)
+    }
+
+    /// Capture only changed supported content. PDF bytes stream directly to bounded disk.
+    pub fn prepare(
+        &self,
+        connection: &Connection,
+        vault_root: &Path,
+        spool_root: &Path,
+        files: &[FileRecordInput],
+    ) -> Result<PreparedContentBatch, ContentError> {
+        self.prepare_with_captures(connection, vault_root, spool_root, files, &HashMap::new())
+    }
+
+    /// Reuse source captures supplied by verified reconciliation.
+    pub fn prepare_with_captures(
+        &self,
+        connection: &Connection,
+        vault_root: &Path,
+        spool_root: &Path,
+        files: &[FileRecordInput],
+        captures: &HashMap<String, CapturedFile>,
+    ) -> Result<PreparedContentBatch, ContentError> {
+        ContentPass::default()
+            .prepare_with_captures(connection, vault_root, spool_root, files, captures)
     }
 
     /// Publish prepared revisions within the caller's inventory/search transaction.

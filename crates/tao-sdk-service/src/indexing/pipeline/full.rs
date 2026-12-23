@@ -76,7 +76,25 @@ impl FullIndexService {
                 });
             }
         }
-        apply::apply_changes(
+        // Large initial loads touch random pages across several B-trees. Keep
+        // those pages resident through commit, then restore the caller's limit.
+        let previous_cache = if changes.len() >= 512 {
+            connection
+                .pragma_query_value(None, "cache_size", |row| row.get::<_, i64>(0))
+                .ok()
+                .filter(|size| (-131072..0).contains(size))
+        } else {
+            None
+        };
+        if previous_cache.is_some() {
+            connection
+                .pragma_update(None, "cache_size", -131072)
+                .map_err(|error| FullIndexError::CanonicalState {
+                    operation: "set_rebuild_cache",
+                    message: error.to_string(),
+                })?;
+        }
+        let result = apply::apply_changes(
             vault_root,
             connection,
             changes,
@@ -87,7 +105,16 @@ impl FullIndexService {
                 force_full_corpus: true,
                 expected_generation: Some(generation),
             },
-        )?;
+        );
+        if let Some(size) = previous_cache {
+            connection
+                .pragma_update(None, "cache_size", size)
+                .map_err(|error| FullIndexError::CanonicalState {
+                    operation: "restore_rebuild_cache",
+                    message: error.to_string(),
+                })?;
+        }
+        result?;
         let count = |sql: &str| {
             connection
                 .query_row(sql, [], |row| row.get::<_, u64>(0))

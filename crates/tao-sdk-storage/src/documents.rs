@@ -117,7 +117,8 @@ impl DiagnosticsRepository {
     }
     /// Remove a recovered path's diagnostic.
     pub fn clear_for_path(c: &Connection, path: &str) -> rusqlite::Result<()> {
-        c.execute("DELETE FROM file_diagnostics WHERE path=?1", [path])?;
+        c.prepare_cached("DELETE FROM file_diagnostics WHERE path=?1")?
+            .execute([path])?;
         Ok(())
     }
     /// Read all outstanding diagnostics in stable order.

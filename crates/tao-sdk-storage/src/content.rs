@@ -98,18 +98,18 @@ impl ContentRepository {
         connection: &Connection,
         file_id: &str,
     ) -> rusqlite::Result<Option<ContentDocumentRecord>> {
-        connection.query_row("SELECT file_id,format,file_group,observed_size,observed_modified_ms,desired_revision,served_revision,served_extractor_identity,extractor_identity,coverage,availability,metadata_json,diagnostics_json FROM content_documents WHERE file_id=?1", [file_id], document_row).optional()
+        connection.prepare_cached(
+            "SELECT file_id,format,file_group,observed_size,observed_modified_ms,desired_revision,served_revision,served_extractor_identity,extractor_identity,coverage,availability,metadata_json,diagnostics_json FROM content_documents WHERE file_id=?1"
+        )?.query_row([file_id], document_row).optional()
     }
 
     pub fn upsert(
         connection: &Connection,
         document: &ContentDocumentRecord,
     ) -> rusqlite::Result<()> {
-        connection.execute("INSERT INTO content_documents(file_id,format,file_group,observed_size,observed_modified_ms,desired_revision,served_revision,served_extractor_identity,extractor_identity,coverage,availability,metadata_json,diagnostics_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(file_id) DO UPDATE SET format=excluded.format,file_group=excluded.file_group,observed_size=excluded.observed_size,observed_modified_ms=excluded.observed_modified_ms,desired_revision=excluded.desired_revision,served_revision=excluded.served_revision,served_extractor_identity=excluded.served_extractor_identity,extractor_identity=excluded.extractor_identity,coverage=excluded.coverage,availability=excluded.availability,metadata_json=excluded.metadata_json,diagnostics_json=excluded.diagnostics_json", params![document.file_id,document.format,document.file_group,document.observed_size,document.observed_modified_ms,document.desired_revision,document.served_revision,document.served_extractor_identity,document.extractor_identity,document.coverage,document.availability,document.metadata_json,document.diagnostics_json])?;
-        connection.execute("UPDATE extraction_jobs SET state='superseded',lease_token=NULL WHERE file_id=?1 AND (desired_revision<>?2 OR extractor_identity<>?3) AND state<>'superseded'", params![document.file_id,document.desired_revision,document.extractor_identity])?;
-        connection.execute(
-            "DELETE FROM extraction_staged_pages WHERE job_id IN (SELECT job_id FROM extraction_jobs WHERE file_id=?1 AND state='superseded')",
-            [&document.file_id],
+        connection.prepare_cached("INSERT INTO content_documents(file_id,format,file_group,observed_size,observed_modified_ms,desired_revision,served_revision,served_extractor_identity,extractor_identity,coverage,availability,metadata_json,diagnostics_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(file_id) DO UPDATE SET format=excluded.format,file_group=excluded.file_group,observed_size=excluded.observed_size,observed_modified_ms=excluded.observed_modified_ms,desired_revision=excluded.desired_revision,served_revision=excluded.served_revision,served_extractor_identity=excluded.served_extractor_identity,extractor_identity=excluded.extractor_identity,coverage=excluded.coverage,availability=excluded.availability,metadata_json=excluded.metadata_json,diagnostics_json=excluded.diagnostics_json")?.execute(params![document.file_id,document.format,document.file_group,document.observed_size,document.observed_modified_ms,document.desired_revision,document.served_revision,document.served_extractor_identity,document.extractor_identity,document.coverage,document.availability,document.metadata_json,document.diagnostics_json])?;
+        connection.prepare_cached("UPDATE extraction_jobs SET state='superseded',lease_token=NULL WHERE file_id=?1 AND (desired_revision<>?2 OR extractor_identity<>?3) AND state<>'superseded'")?.execute(params![document.file_id,document.desired_revision,document.extractor_identity])?;
+        connection.prepare_cached("DELETE FROM extraction_staged_pages WHERE job_id IN (SELECT job_id FROM extraction_jobs WHERE file_id=?1 AND state='superseded')")?.execute([&document.file_id],
         )?;
         Ok(())
     }
@@ -188,7 +188,7 @@ impl ContentRepository {
     }
 
     pub fn enqueue(connection: &Connection, job: &ExtractionJobRecord) -> rusqlite::Result<()> {
-        connection.execute("INSERT INTO extraction_jobs(job_id,file_id,desired_revision,extractor_identity,spool_name,state) VALUES(?1,?2,?3,?4,?5,'queued') ON CONFLICT(file_id,desired_revision,extractor_identity) DO UPDATE SET spool_name=excluded.spool_name,state='queued',attempts=0,next_attempt_ms=0,lease_token=NULL,lease_until_ms=0,diagnostic='' WHERE extraction_jobs.state='superseded'", params![job.job_id,job.file_id,job.desired_revision,job.extractor_identity,job.spool_name])?;
+        connection.prepare_cached("INSERT INTO extraction_jobs(job_id,file_id,desired_revision,extractor_identity,spool_name,state) VALUES(?1,?2,?3,?4,?5,'queued') ON CONFLICT(file_id,desired_revision,extractor_identity) DO UPDATE SET spool_name=excluded.spool_name,state='queued',attempts=0,next_attempt_ms=0,lease_token=NULL,lease_until_ms=0,diagnostic='' WHERE extraction_jobs.state='superseded'")?.execute(params![job.job_id,job.file_id,job.desired_revision,job.extractor_identity,job.spool_name])?;
         Ok(())
     }
 

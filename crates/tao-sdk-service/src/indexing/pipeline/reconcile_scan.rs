@@ -249,6 +249,7 @@ impl ReconciliationScannerService {
             .into_iter()
             .map(|record| (record.normalized_path.clone(), record))
             .collect::<HashMap<_, _>>();
+        let content_pass = crate::content::ContentPass::default();
         let mut plan = ReconciliationPlan {
             generation,
             scanned_files: manifest.entries.len() as u64,
@@ -285,7 +286,7 @@ impl ReconciliationScannerService {
                 || indexed.is_markdown != (kind == FileKind::Markdown)
                 || (!content_bearing && !indexed.hash_blake3.is_empty());
             if matches!(kind, FileKind::PlainText | FileKind::Pdf) {
-                changed |= crate::ContentIndexService
+                changed |= content_pass
                     .needs_refresh(connection, &indexed.file_id, &entry.normalized)
                     .map_err(|source| ReconciliationScanError::Content {
                         source: Box::new(source),

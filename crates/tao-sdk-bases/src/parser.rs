@@ -6,8 +6,8 @@ use thiserror::Error;
 
 use crate::ast::{
     BaseAggregateOp, BaseAggregateSpec, BaseColumnConfig, BaseDocument, BaseFilterClause,
-    BaseFilterOp, BaseNullOrder, BaseRelationSpec, BaseRollupOp, BaseRollupSpec, BaseSortClause,
-    BaseSortDirection, BaseViewDefinition, BaseViewKind,
+    BaseFilterExpression, BaseFilterOp, BaseNullOrder, BaseRelationSpec, BaseRollupOp,
+    BaseRollupSpec, BaseSortClause, BaseSortDirection, BaseViewDefinition, BaseViewKind,
 };
 use crate::lexer::{normalize_obsidian_field_key, parse_function_argument};
 
@@ -142,6 +142,7 @@ pub fn parse_base_document(input: &str) -> Result<BaseDocument, BaseParseError> 
 struct ObsidianRootDefaults {
     source: Option<String>,
     filters: Vec<BaseFilterClause>,
+    filter_expression: Option<BaseFilterExpression>,
 }
 
 fn parse_view(
@@ -157,9 +158,11 @@ fn parse_view(
                 kind,
                 source: defaults.source.clone(),
                 filters: defaults.filters.clone(),
+                filter_expression: defaults.filter_expression.clone(),
                 sorts: Vec::new(),
                 columns: Vec::new(),
                 group_by: Vec::new(),
+                row_group_by: None,
                 aggregates: Vec::new(),
                 relations: Vec::new(),
                 rollups: Vec::new(),
@@ -176,7 +179,11 @@ fn parse_view_mapping(
     view_index: usize,
     defaults: &ObsidianRootDefaults,
 ) -> Result<BaseViewDefinition, BaseParseError> {
-    for (left, right) in [("sorts", "sort"), ("columns", "order")] {
+    for (left, right) in [
+        ("sorts", "sort"),
+        ("columns", "order"),
+        ("group_by", "groupBy"),
+    ] {
         if mapping.contains_key(left) && mapping.contains_key(right) {
             return Err(BaseParseError::UnsupportedValue {
                 view_index,
@@ -233,39 +240,25 @@ fn parse_view_mapping(
         })?);
     }
     let mut filters = defaults.filters.clone();
-    filters.extend(parse_filters(mapping, view_index)?);
-    let mut sorts = parse_sorts(mapping, view_index)?;
-    // Obsidian groups the display, preserving every file. Tao's group_by
-    // instead collapses members into aggregate rows, which would lose data.
-    if let Some(group) = mapping.get("groupBy") {
-        if mapping.contains_key("group_by") || mapping.contains_key("aggregates") {
-            return Err(BaseParseError::UnsupportedValue {
-                view_index,
-                field: "groupBy".into(),
-                value: "cannot combine display grouping with aggregate grouping".into(),
-            });
+    let mut expressions = defaults.filter_expression.clone().into_iter().collect();
+    match mapping_get(mapping, "filters") {
+        Some(Value::Sequence(clauses)) => filters.extend(parse_filters(clauses, view_index)?),
+        Some(value) => {
+            let expression =
+                parse_obsidian_filter(value).map_err(|error| BaseParseError::UnsupportedValue {
+                    view_index,
+                    field: "filters".to_string(),
+                    value: error.to_string(),
+                })?;
+            split_conjuncts(expression, &mut filters, &mut expressions);
         }
-        let group = group
-            .as_mapping()
-            .ok_or_else(|| BaseParseError::InvalidFieldType {
-                view_index,
-                field: "groupBy".into(),
-                expected: "mapping",
-            })?;
-        validate_mapping_fields(group, &["property", "direction"], view_index, "groupBy")?;
-        let key = required_string_field(group, view_index, "property", "groupBy")?;
-        let direction = required_string_field(group, view_index, "direction", "groupBy")?;
-        sorts.insert(
-            0,
-            BaseSortClause {
-                key: normalize_obsidian_field_key(&key),
-                direction: parse_sort_direction(&direction, view_index, "groupBy")?,
-                null_order: BaseNullOrder::First,
-            },
-        );
+        None => {}
     }
+    let filter_expression = conjuncts(expressions);
+    let sorts = parse_sorts(mapping, view_index)?;
     let columns = parse_columns(mapping, view_index)?;
     let group_by = parse_group_by(mapping, view_index)?;
+    let row_group_by = parse_row_group_by(mapping, view_index)?;
     let aggregates = parse_aggregates(mapping, view_index)?;
     let relations = parse_relations(mapping, view_index)?;
     let rollups = parse_rollups(mapping, view_index)?;
@@ -276,9 +269,11 @@ fn parse_view_mapping(
         kind,
         source,
         filters,
+        filter_expression,
         sorts,
         columns,
         group_by,
+        row_group_by,
         aggregates,
         relations,
         rollups,
@@ -390,62 +385,92 @@ fn parse_rollup_op(
 }
 
 fn parse_obsidian_root_defaults(root: &Mapping) -> Result<ObsidianRootDefaults, BaseParseError> {
-    let (source, filters) = parse_obsidian_root_filters(root)?;
-    Ok(ObsidianRootDefaults { source, filters })
-}
-
-fn parse_obsidian_root_filters(
-    root: &Mapping,
-) -> Result<(Option<String>, Vec<BaseFilterClause>), BaseParseError> {
-    let Some(raw_filters) = mapping_get(root, "filters") else {
-        return Ok((None, Vec::new()));
-    };
-    let Value::Mapping(filters_map) = raw_filters else {
-        return Err(BaseParseError::InvalidRootFieldType {
-            field: "filters".to_string(),
-            expected: "mapping",
-        });
-    };
-    if filters_map.len() != 1 || !filters_map.contains_key("and") {
-        return Err(BaseParseError::UnsupportedRootFilter {
-            expression: "root filters support only an 'and' sequence".to_string(),
-        });
-    }
-    let and_filters = mapping_get(filters_map, "and").expect("validated and key");
-    let Value::Sequence(expressions) = and_filters else {
-        return Err(BaseParseError::InvalidRootFieldType {
-            field: "filters.and".to_string(),
-            expected: "sequence",
-        });
-    };
-
-    let mut source: Option<String> = None;
-    let mut clauses = Vec::new();
-    for expression in expressions {
-        let Value::String(raw_expression) = expression else {
-            return Err(BaseParseError::InvalidRootFieldType {
-                field: "filters.and[]".to_string(),
-                expected: "string",
-            });
-        };
-        let parsed = parse_obsidian_filter_expression(raw_expression)?;
-        match parsed {
-            ObsidianFilterExpr::InFolder(path) => {
-                source = Some(if let Some(existing) = &source {
+    let mut defaults = ObsidianRootDefaults::default();
+    if let Some(raw) = mapping_get(root, "filters") {
+        let mut expressions = Vec::new();
+        split_conjuncts(
+            parse_obsidian_filter(raw)?,
+            &mut defaults.filters,
+            &mut expressions,
+        );
+        let mut residual = Vec::new();
+        for expression in expressions {
+            if let BaseFilterExpression::InFolder(path) = expression {
+                defaults.source = Some(if let Some(existing) = &defaults.source {
                     intersect_source_paths(existing, &path).ok_or_else(|| {
                         BaseParseError::UnsupportedRootFilter {
-                            expression: raw_expression.clone(),
+                            expression: "root folder scopes are disjoint".to_string(),
                         }
                     })?
                 } else {
                     path
                 });
+            } else {
+                residual.push(expression);
             }
-            ObsidianFilterExpr::Clause(clause) => clauses.push(clause),
         }
+        defaults.filter_expression = conjuncts(residual);
     }
+    Ok(defaults)
+}
 
-    Ok((source, clauses))
+fn parse_obsidian_filter(value: &Value) -> Result<BaseFilterExpression, BaseParseError> {
+    use BaseFilterExpression::{All, Any, None as NoMatches};
+    match value {
+        Value::String(expression) => parse_obsidian_filter_expression(expression),
+        Value::Mapping(map) if map.len() == 1 => {
+            let (operator, children) = map.iter().next().expect("one filter operator");
+            let group = match operator.as_str() {
+                Some("and") => All,
+                Some("or") => Any,
+                Some("not") => NoMatches,
+                _ => {
+                    return Err(BaseParseError::UnsupportedRootFilter {
+                        expression: "expected filter operator 'and', 'or', or 'not'".to_string(),
+                    });
+                }
+            };
+            let Value::Sequence(children) = children else {
+                return Err(BaseParseError::UnsupportedRootFilter {
+                    expression: "filter group must contain a sequence".to_string(),
+                });
+            };
+            Ok(group(
+                children
+                    .iter()
+                    .map(parse_obsidian_filter)
+                    .collect::<Result<_, _>>()?,
+            ))
+        }
+        _ => Err(BaseParseError::UnsupportedRootFilter {
+            expression: "expected a filter statement or a single-operator filter mapping"
+                .to_string(),
+        }),
+    }
+}
+
+fn split_conjuncts(
+    expression: BaseFilterExpression,
+    filters: &mut Vec<BaseFilterClause>,
+    expressions: &mut Vec<BaseFilterExpression>,
+) {
+    match expression {
+        BaseFilterExpression::All(children) => {
+            for child in children {
+                split_conjuncts(child, filters, expressions);
+            }
+        }
+        BaseFilterExpression::Clause(clause) => filters.push(clause),
+        remaining => expressions.push(remaining),
+    }
+}
+
+fn conjuncts(mut expressions: Vec<BaseFilterExpression>) -> Option<BaseFilterExpression> {
+    match expressions.len() {
+        0 => None,
+        1 => expressions.pop(),
+        _ => Some(BaseFilterExpression::All(expressions)),
+    }
 }
 
 fn intersect_source_paths(left: &str, right: &str) -> Option<String> {
@@ -464,14 +489,9 @@ fn intersect_source_paths(left: &str, right: &str) -> Option<String> {
     }
 }
 
-enum ObsidianFilterExpr {
-    InFolder(String),
-    Clause(BaseFilterClause),
-}
-
 fn parse_obsidian_filter_expression(
     expression: &str,
-) -> Result<ObsidianFilterExpr, BaseParseError> {
+) -> Result<BaseFilterExpression, BaseParseError> {
     let trimmed = expression.trim();
     if trimmed.is_empty() {
         return Err(BaseParseError::UnsupportedRootFilter {
@@ -486,12 +506,12 @@ fn parse_obsidian_filter_expression(
     };
 
     if let Some(argument) = parse_function_argument(body, "file.inFolder(", ')') {
-        if negated {
-            return Err(BaseParseError::UnsupportedRootFilter {
-                expression: expression.to_string(),
-            });
-        }
-        return Ok(ObsidianFilterExpr::InFolder(argument));
+        let folder = BaseFilterExpression::InFolder(argument);
+        return Ok(if negated {
+            BaseFilterExpression::None(vec![folder])
+        } else {
+            folder
+        });
     }
 
     if let Some(argument) = parse_function_argument(body, "file.name.startsWith(", ')') {
@@ -504,7 +524,7 @@ fn parse_obsidian_filter_expression(
             },
             value: serde_json::Value::String(argument),
         };
-        return Ok(ObsidianFilterExpr::Clause(clause));
+        return Ok(BaseFilterExpression::Clause(clause));
     }
 
     if let Some(field_expr) = body.strip_suffix(".isEmpty()") {
@@ -519,11 +539,11 @@ fn parse_obsidian_filter_expression(
             op: BaseFilterOp::IsEmpty,
             value: serde_json::Value::Bool(!negated),
         };
-        return Ok(ObsidianFilterExpr::Clause(clause));
+        return Ok(BaseFilterExpression::Clause(clause));
     }
 
     if let Some(clause) = parse_obsidian_comparison_clause(body, negated, expression)? {
-        return Ok(ObsidianFilterExpr::Clause(clause));
+        return Ok(BaseFilterExpression::Clause(clause));
     }
 
     Err(BaseParseError::UnsupportedRootFilter {
@@ -653,20 +673,9 @@ fn validate_mapping_fields(
 }
 
 fn parse_filters(
-    mapping: &Mapping,
+    filters: &[Value],
     view_index: usize,
 ) -> Result<Vec<BaseFilterClause>, BaseParseError> {
-    let Some(raw_filters) = mapping_get(mapping, "filters") else {
-        return Ok(Vec::new());
-    };
-    let Value::Sequence(filters) = raw_filters else {
-        return Err(BaseParseError::InvalidFieldType {
-            view_index,
-            field: "filters".to_string(),
-            expected: "sequence",
-        });
-    };
-
     let mut parsed = Vec::with_capacity(filters.len());
     for (filter_index, filter_value) in filters.iter().enumerate() {
         let Value::Mapping(filter_map) = filter_value else {
@@ -945,6 +954,31 @@ fn parse_group_by(mapping: &Mapping, view_index: usize) -> Result<Vec<String>, B
             }),
         })
         .collect()
+}
+
+fn parse_row_group_by(
+    mapping: &Mapping,
+    view_index: usize,
+) -> Result<Option<BaseSortClause>, BaseParseError> {
+    let Some(value) = mapping_get(mapping, "groupBy") else {
+        return Ok(None);
+    };
+    let Value::Mapping(group) = value else {
+        return Err(BaseParseError::InvalidFieldType {
+            view_index,
+            field: "groupBy".to_string(),
+            expected: "mapping",
+        });
+    };
+    validate_mapping_fields(group, &["property", "direction"], view_index, "groupBy")?;
+    let property = required_string_field(group, view_index, "property", "groupBy")?;
+    let direction = required_string_field(group, view_index, "direction", "groupBy")?;
+    let direction = parse_sort_direction(&direction, view_index, "groupBy")?;
+    Ok(Some(BaseSortClause {
+        key: normalize_obsidian_field_key(&property),
+        direction,
+        null_order: BaseNullOrder::First,
+    }))
 }
 
 fn parse_aggregates(

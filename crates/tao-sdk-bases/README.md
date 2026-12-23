@@ -42,9 +42,9 @@ Base YAML -> parser -> typed document -> validation -> registry/planner -> servi
 - Ordered predicates do not match missing or explicit-null values. Incompatible non-null operand types are errors. Sorting has a separate deterministic type order; descending direction does not reverse explicit null placement.
 - `exists` distinguishes an absent property from an explicit null. `is_empty` matches absence, null, an empty string, or an empty collection. Whitespace, `0`, and `false` are not empty.
 - Property keys are case-sensitive. File aliases such as `file.name` retain their existing canonical column names; use `note.title`, `note.path`, etc. to read frontmatter fields that collide with file metadata.
-- Root Obsidian filters currently support an `and` sequence of supported expressions. Unsupported logical structures, formulas, execution-affecting fields, invalid operands, and invalid aggregate/rollup references are reported rather than ignored.
-- Obsidian table `groupBy: {property: team, direction: ASC}` preserves individual files in contiguous groups. Flat results sort by the group property before the view’s other sorts. Use ASC or DESC. This display grouping cannot be combined with Tao aggregate `group_by` or `aggregates`.
-- Filters run before grouping. Grouped sorts refer to grouping keys or aggregate aliases; aggregate filters are not supported. Count counts rows and accepts no source key. Integer-only sums remain integers and fail explicitly when outside the supported JSON number range.
+- Obsidian root and view filters accept supported expressions as strings, or nested `and`, `or`, and `not` groups. Root and view conditions both apply. Unsupported expressions, formulas, execution-affecting fields, invalid operands, and invalid aggregate/rollup references are reported.
+- Obsidian `groupBy` orders sections by the selected property while retaining each note row and applying view sorts within sections. The page includes the group values and row ranges. Specify `property` and `direction` (ASC or DESC). Manual `groupOrder` and mixing display grouping with aggregates are unsupported.
+- Filters run before grouping. Tao aggregate grouping sorts refer to grouping keys or aggregate aliases; aggregate filters are not supported. Count counts rows and accepts no source key. Integer-only sums remain integers and fail explicitly when outside the supported JSON number range.
 
 ## Execution
 
