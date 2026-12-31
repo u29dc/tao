@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --python 3.15
 """Check every link row through the CLI against the independently decoded index."""
 
 import argparse

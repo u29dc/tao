@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --python 3.15
 """Compare the Rust dump with a frozen Blood snapshot. No vault writes.
 
 Missing/bad records exit 2. A comparison exits 1 for a difference, 0 for a

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --python 3.15
 """Deploy a prebuilt accurate snapshot on macOS, retaining the previous release.
 
 install requires --replace to change an existing installation. It pauses and

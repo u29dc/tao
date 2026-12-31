@@ -1,6 +1,7 @@
 # Native helpers and the Rust process ship as a single versioned unit.
 SOURCES := $(shell find src -type f) Cargo.toml Cargo.lock
 POPPLER ?= $(firstword $(wildcard /opt/homebrew/opt/poppler /usr/local/opt/poppler))
+RUFF := uvx ruff@0.17.8
 BIN := build/tao build/tao-watch build/tao-pages
 SIGN = codesign --force --sign - $@.next && codesign --verify --strict $@.next && mv $@.next $@
 .PHONY: all check test verify format-check lint types test-release audit verify-all clean
@@ -29,11 +30,11 @@ build/tao-pages: native/pages.mm native/vision_pool.hpp Makefile | build
 
 format-check:
 	cargo fmt --all --check
-	ruff format --check scripts tests
+	$(RUFF) format --check scripts tests
 
 lint:
 	cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
-	ruff check scripts tests
+	$(RUFF) check scripts tests
 	shellcheck tao scripts/*.sh
 
 types:
@@ -43,7 +44,7 @@ check: format-check lint types
 
 test: all
 	TAO_PAGES="$(CURDIR)/build/tao-pages" cargo test --workspace --locked
-	python3 -B -m unittest discover -s tests
+	PYTHONDONTWRITEBYTECODE=1 uv run --python 3.15 -m unittest discover -s tests
 
 test-release: all
 	TAO_PAGES="$(CURDIR)/build/tao-pages" cargo test --workspace --locked --release

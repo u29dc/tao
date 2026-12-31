@@ -36,15 +36,15 @@ An open session reloads the snapshot when its base or edit file changes. It refu
 
 ## Build and install
 
-Use an Apple Silicon Mac, the Xcode Command Line Tools, a current stable Rust toolchain with Clippy and rustfmt, and Python 3.14+ for the verification suite. Keep the checkout and private index outside the vault.
+Use an Apple Silicon Mac, the Xcode Command Line Tools, a current stable Rust toolchain with Clippy and rustfmt, and uv for the verification suite. Keep the checkout and private index outside the vault.
 
 ```sh
-brew install poppler qpdf tesseract ruff shellcheck
+brew install poppler qpdf tesseract uv shellcheck
 cargo install cargo-audit --locked  # once, if missing
 bun run util:check
 ```
 
-`bun run util:check` builds the release CLI and both native helpers, verifies their ad hoc macOS signatures, checks formatting, lints and types, tests the workspace in debug and release, runs the Python integration suite and audits Cargo.lock. The audit refreshes the RustSec advisory database. No JavaScript dependencies, Blood installation or live vault are required. The command leaves the installation and watcher untouched.
+`bun run util:check` builds the release CLI and both native helpers, verifies their ad hoc macOS signatures, checks formatting, lints and types, tests the workspace in debug and release, runs the Python integration suite and audits Cargo.lock. The audit refreshes the RustSec advisory database. No JavaScript dependencies, Blood installation or live vault are required. The integration tests and scripts run through uv with Python 3.15. They use the standard library, so no project environment is needed. uvx supplies the pinned Ruff release. The first run may download these tools. The command leaves the installation and watcher untouched.
 
 Use `make -j3 all && make verify-all` without Bun. For a build alone run `bun run build`. Clean local build products with `bun run util:clean`. Apple Vision may compile a model on first use. Keep that cost separate from repeat extraction times.
 
@@ -54,13 +54,13 @@ mkdir -p -m 700 .local
 I="$PWD/.local/accurate.idx"
 ./tao --vault-root "$V" --index "$I" vault reindex --pdf-pages 512 --ocr-pages 512 --ocr-mode accurate
 ./tao --vault-root "$V" --index "$I" vault preflight
-python3 -B scripts/verify_index.py "$I"
-python3 -B scripts/install.py install --vault-root "$V" --index "$I"
-python3 -B scripts/install.py watch
+uv run --python 3.15 scripts/verify_index.py "$I"
+uv run --python 3.15 scripts/install.py install --vault-root "$V" --index "$I"
+uv run --python 3.15 scripts/install.py watch
 "$HOME/.tools/tao/tao" health
 ```
 
-Put `$HOME/.tools/tao` on PATH or point a wrapper at its launcher. Keep the relative layout intact. The installer accepts only current, local, accurate 512/512 snapshots. For an upgrade, build a new index at a fresh path and add `--replace` to the install command. It pauses a managed watcher, exchanges installations atomically and verifies the new release before resuming. Save the reported backup path. Use `python3 -B scripts/install.py rollback --backup "$BACKUP"` to exchange them again. Use `status` or `unwatch` to inspect or disable the login agent.
+Put `$HOME/.tools/tao` on PATH or point a wrapper at its launcher. Keep the relative layout intact. The installer accepts only current, local, accurate 512/512 snapshots. For an upgrade, build a new index at a fresh path and add `--replace` to the install command. It pauses a managed watcher, exchanges installations atomically and verifies the new release before resuming. Save the reported backup path. Use `uv run --python 3.15 scripts/install.py rollback --backup "$BACKUP"` to exchange them again. Use `status` or `unwatch` to inspect or disable the login agent.
 
 Explicit `--vault-root` and `--index` take precedence. The launcher reads `TAO_VAULT_ROOT` and `TAO_INDEX`, falling back to `.local/vault-root` and `.local/vault.idx`. Other roots receive separate hashed snapshot filenames if no index is specified. The core binary accepts `TAO_BLOOD_INDEX` for direct invocation.
 
@@ -145,8 +145,8 @@ mkdir -m 700 .local/blood
 git archive f2001a7c54db24090ced4be07b907e9da9f02512 | tar -xf - -C .local/blood
 make -C .local/blood bootstrap
 make -C .local/blood -j3
-python3 -B scripts/scale_check.py --size 12000 --rounds 3
-python3 -B scripts/scale_check.py --size 100000 --rounds 1
+uv run --python 3.15 scripts/scale_check.py --size 12000 --rounds 3
+uv run --python 3.15 scripts/scale_check.py --size 100000 --rounds 1
 ```
 
 For a real comparison, build both snapshots on unchanged files with identical page windows. Use a fresh private path for each. Supply the Blood snapshot as `--baseline`, the Rust snapshot as `--index` and the same physical root as `--vault-root` to the following tools.

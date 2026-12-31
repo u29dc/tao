@@ -4,6 +4,7 @@ import argparse
 import json
 import statistics
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -46,7 +47,7 @@ def run(root, folder, rounds):
         result = (
             subprocess.run(
                 [
-                    "python3",
+                    sys.executable,
                     "-B",
                     HERE / "scripts/parity_check.py",
                     "--vault-root",
