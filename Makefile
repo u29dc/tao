@@ -2,9 +2,16 @@
 SOURCES := $(shell find src -type f) Cargo.toml Cargo.lock
 POPPLER ?= $(firstword $(wildcard /opt/homebrew/opt/poppler /usr/local/opt/poppler))
 RUFF := uvx ruff@0.17.8
+BUN := bun
+ifneq ($(wildcard $(HOME)/.bunfig.toml),)
+BUN += --config="$(HOME)/.bunfig.toml"
+else
+FMT_DEFAULTS := --print-width=200 --prose-wrap=never
+endif
+BUN_FMT := $(BUN) fmt --no-script $(FMT_DEFAULTS)
 BIN := build/tao build/tao-watch build/tao-pages
 SIGN = codesign --force --sign - $@.next && codesign --verify --strict $@.next && mv $@.next $@
-.PHONY: all check test verify format-check lint types test-release audit verify-all clean
+.PHONY: all check test verify format format-check lint types test-release audit verify-all clean
 all: $(BIN)
 
 build:
@@ -28,11 +35,18 @@ build/tao-pages: native/pages.mm native/vision_pool.hpp Makefile | build
 	strip -x $@.next
 	$(SIGN)
 
+format:
+	$(BUN_FMT) .
+	cargo fmt --all
+	$(RUFF) format scripts tests
+
 format-check:
+	$(BUN_FMT) --check .
 	cargo fmt --all --check
 	$(RUFF) format --check scripts tests
 
 lint:
+	$(BUN) lint --no-script --ignore-path=.gitignore --no-error-on-unmatched-pattern .
 	cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 	$(RUFF) check scripts tests
 	shellcheck tao scripts/*.sh
