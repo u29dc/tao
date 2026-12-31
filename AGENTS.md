@@ -13,7 +13,7 @@ This checkout owns Tao. Keep vault access read-only. Store all runtime data outs
 
 ## Development
 
-- Runtime code lives in `src/*.blood`. The macOS FSEvents supervisor lives in `native/watch.c` and local OCR in `native/pages.mm`. Keep Python limited to installation, verification and measurement. Pin and checksum compiler archives.
-- Build with `make`. Run `make verify` after runtime changes. Run `ruff check scripts tests` when changing Python. Use disposable fixture vaults with explicit root and index paths. Include negative and malformed cases.
-- Preserve sorted path identities and row bounds. Validate the graph transpose. Schema changes to the persisted format require a magic/version change, reader checks and updated independent verifiers. Never repurpose an unknown file as an index.
+- The Rust core lives in `src/`. Keep unsafe Rust forbidden. The macOS FSEvents supervisor lives in `native/watch.c` and page extraction in `native/pages.mm` with independent Vision workers in `native/vision_pool.hpp`. Keep Python limited to installation, verification and measurement. Use the locked dependency set. Only comparative benchmarks need a historical checkout in ignored `.local/blood`.
+- Run `bun run util:check` to build both the CLI and native helpers, check and test the workspace and audit dependencies. Use disposable fixture vaults with explicit root and index paths. Include negative and malformed cases.
+- Preserve sorted path identities and row bounds. Validate the graph transpose and agreement between link evidence, base rows and edits. Use `scripts/verify_index.py` on a compacted candidate. Schema changes to the persisted format require a magic/version change, reader checks and updated independent verifiers. Never repurpose an unknown file as an index.
 - Live measurements require the owner’s permission. Keep generated data in a private directory outside the vault. Run aggregate verification before comparing performance. Record both one-command and session timings with payload differences. No user evidence belongs in fixtures.

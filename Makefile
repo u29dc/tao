@@ -1,48 +1,65 @@
-BLOOD ?= $(if $(wildcard .local/bin/blood),.local/bin/blood,blood)
-SOURCES := $(wildcard src/*.blood) package.blood
-BIN := build/tao
-.PHONY: all bootstrap check test asan verify
-ifeq ($(shell uname -s),Darwin)
-WATCH := build/tao-watch
+# Native helpers and the Rust process ship as a single versioned unit.
+SOURCES := $(shell find src -type f) Cargo.toml Cargo.lock
 POPPLER ?= $(firstword $(wildcard /opt/homebrew/opt/poppler /usr/local/opt/poppler))
-ifneq ($(POPPLER),)
-PAGES := build/tao-pages
-endif
-endif
-all: $(BIN) $(PAGES) $(WATCH)
-build/tao-watch: native/watch.c Makefile
-	mkdir -p build
-	xcrun clang -std=c11 -Os -Wall -Wextra -Werror -framework CoreServices -framework CoreFoundation $< -o $@.next
-	strip -x $@.next && codesign --force --sign - $@.next
-	mv $@.next $@
-build/tao-pages: native/pages.mm Makefile
-	mkdir -p build
-	xcrun clang++ -std=c++17 -Os -fobjc-arc -Wall -Wextra -Werror -Wl,-dead_strip -isystem $(POPPLER)/include/poppler/cpp -L$(POPPLER)/lib -lpoppler-cpp -framework Foundation -framework CoreGraphics -framework Vision -framework ImageIO $< -o $@.next
-	strip -x $@.next && codesign --force --sign - $@.next
-	mv $@.next $@
-bootstrap:
-	./scripts/bootstrap.sh
-check:
-	$(BLOOD) check --all-errors
-	$(BLOOD) lint
-$(BIN): $(SOURCES) Makefile
-	mkdir -p build
-	$(BLOOD) build --release --opt z --lto full -o $@.next
-	if [ "$$(uname -s)" = Darwin ]; then strip $@.next && codesign --force --sign - $@.next; fi
-	mv $@.next $@
-test: check all
-	$(BLOOD) test --release
-	python3 -B -m unittest discover -s tests
-asan:
-	$(BLOOD) test --release --asan
+BIN := build/tao build/tao-watch build/tao-pages
+SIGN = codesign --force --sign - $@.next && codesign --verify --strict $@.next && mv $@.next $@
+.PHONY: all check test verify format-check lint types test-release audit verify-all clean
+all: $(BIN)
 
-verify: test
-	$(BLOOD) test --guard
-	$(BLOOD) test --release --asan
-	$(BLOOD) test --release --ubsan
-	ruff check scripts tests
+build:
+	mkdir -p $@
+
+build/tao: $(SOURCES) Makefile | build
+	cargo build --workspace --locked --release --target-dir target
+	cp target/release/tao $@.next
+	$(SIGN)
+
+build/tao-watch: native/watch.c Makefile | build
+	xcrun clang -std=c11 -Os -Wall -Wextra -Werror -framework CoreServices -framework CoreFoundation $< -o $@.next
+	strip -x $@.next
+	$(SIGN)
+
+build/tao-pages: native/pages.mm native/vision_pool.hpp Makefile | build
+	@test -d "$(POPPLER)/include/poppler/cpp" || { echo 'Set POPPLER to the Homebrew Poppler prefix.' >&2; exit 1; }
+	xcrun clang++ -std=c++17 -O2 -fobjc-arc -Wall -Wextra -Werror -Wl,-dead_strip \
+	    -isystem "$(POPPLER)/include/poppler/cpp" -L"$(POPPLER)/lib" -lpoppler-cpp \
+	    -framework Foundation -framework CoreGraphics -framework Vision -framework ImageIO $< -o $@.next
+	strip -x $@.next
+	$(SIGN)
+
+format-check:
+	cargo fmt --all --check
 	ruff format --check scripts tests
-	shellcheck tao scripts/bootstrap.sh
-ifeq ($(shell uname -s),Darwin)
-	for file in $(BIN) $(WATCH) $(PAGES); do codesign --verify --strict "$$file" || exit 1; done
-endif
+
+lint:
+	cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+	ruff check scripts tests
+	shellcheck tao scripts/*.sh
+
+types:
+	cargo check --workspace --locked --all-targets --all-features
+
+check: format-check lint types
+
+test: all
+	TAO_PAGES="$(CURDIR)/build/tao-pages" cargo test --workspace --locked
+	python3 -B -m unittest discover -s tests
+
+test-release: all
+	TAO_PAGES="$(CURDIR)/build/tao-pages" cargo test --workspace --locked --release
+
+audit:
+	cargo audit
+
+verify: check test
+	for file in $(BIN); do codesign --verify --strict "$$file" || exit 1; done
+
+verify-all: verify test-release audit
+	@echo "Tao verified. CLI, page extractor and watcher are in build/."
+
+# Restrict cleanup to the checkout. Leave installed binaries and indexes alone.
+clean:
+	@test ! -L target && test ! -L build && test ! -L .ruff_cache
+	cargo clean --target-dir target
+	rm -f $(BIN) $(addsuffix .next,$(BIN))
+	rm -rf .ruff_cache

@@ -18,7 +18,8 @@ TAO = REPO / "tao"
 @unittest.skipUnless(sys.platform == "darwin", "FSEvents is macOS-only")
 class WatchTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        (REPO / ".local").mkdir(mode=0o700, exist_ok=True)
+        tmp = tempfile.TemporaryDirectory(dir=REPO / ".local")
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()
         self.root = self.home / "source $(ignored); directory"
@@ -34,7 +35,7 @@ class WatchTests(unittest.TestCase):
             "src = Path(sys.argv[2]) / 'copy.md'\n"
             "data = src.read_text() if src.exists() else None\n"
             "with (out / 'events').open('a') as stream:\n"
-            "    print(json.dumps([os.getpid(), sys.argv[1:], data]), file=stream)\n"
+            "    print(json.dumps([os.getpid(), sys.argv[1:], data, os.getenv('TAO_WATCHED')]), file=stream)\n"
             "if (out / 'pause').exists(): time.sleep(30)\n"
             "if (out / 'busy').exists(): time.sleep(0.85)\n"
             "sys.exit(int((out / 'fail').exists()))\n"
@@ -191,6 +192,12 @@ class WatchTests(unittest.TestCase):
         self.until(lambda: "reconciliation complete" in self.messages())
         self.assertEqual(len(self.runs()), 2)
 
+    def test_final_retry_accepts_a_settled_empty_file(self):
+        (self.home / "fail").touch()
+        self.launch()
+        self.until(lambda: "retry limit reached" in self.messages(), seconds=15)
+        self.assertEqual([r[3] for r in self.runs()], ["1", "1", "1", "0"])
+
     def test_single_followup_while_busy(self):
         busy = self.home / "busy"
         busy.touch()
@@ -213,7 +220,7 @@ class WatchTests(unittest.TestCase):
         self.assertIn("retry 1/3", self.messages())
         self.stop()
         self.assertEqual(self.proc.returncode, 0)
-        for pid, _, _ in self.runs():
+        for pid, *_ in self.runs():
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
 
@@ -262,6 +269,177 @@ class WatchTests(unittest.TestCase):
             check=True,
         )
         subprocess.run([binary], check=True, timeout=5, capture_output=True)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Uses macOS directory exchange")
+class ReleaseTests(unittest.TestCase):
+    """Exercise launch and rollback in disposable directories without launchd."""
+
+    def setUp(self):
+        (REPO / ".local").mkdir(mode=0o700, exist_ok=True)
+        tmp = tempfile.TemporaryDirectory(dir=REPO / ".local")
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name).resolve()
+        self.release = self.work / "separate release"
+        self.root = self.work / "vault test"
+        self.root.mkdir()
+        self.note = self.root / "one.md"
+        self.note.write_text("sample")
+        self.index = self.work / "candidate.idx"
+        self.env = {"HOME": str(self.work), "PATH": os.defpath}
+        self.flags = ["--vault-root", self.root, "--index", self.index]
+        self.build()
+
+    def call(self, *args, ok=True, env=None):
+        p = subprocess.run(
+            args,
+            env=env or self.env,
+            cwd=self.work,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(p.returncode == 0, ok, p.stderr)
+        return p.stdout
+
+    def build(self, *extra):
+        self.call(
+            TAO,
+            *self.flags,
+            "vault",
+            "reindex",
+            "--ocr-mode",
+            "accurate",
+            "--pdf-pages",
+            "512",
+            "--ocr-pages",
+            "512",
+            *extra,
+        )
+
+    def deploy(self, *extra, ok=True):
+        self.call(
+            sys.executable,
+            "-B",
+            REPO / "scripts/install.py",
+            "install",
+            "--home",
+            self.release,
+            *self.flags,
+            *extra,
+            ok=ok,
+        )
+
+    def test_global_overrides(self):
+        env = {
+            **self.env,
+            "TAO_VAULT_ROOT": str(self.root),
+            "TAO_INDEX": str(self.index),
+            "TAO_BLOOD_INDEX": str(self.work / "unused.idx"),
+            "TAO_PAGES": "/does/not/exist",
+        }
+        self.assertTrue(json.loads(self.call(TAO, "health", env=env))["ok"])
+        env["TAO_INDEX"] = str(self.work / "invalid.idx")
+        self.assertTrue(
+            json.loads(self.call(TAO, "health", *self.flags, env=env))["ok"]
+        )
+        self.call(TAO, *self.flags, "health", "--index", self.index, env=env, ok=False)
+        self.call(TAO, *self.flags, "health", "--vault-root", env=env, ok=False)
+
+    def test_upgrade_restore_and_alternate_root(self):
+        self.deploy()
+        client = self.release / "tao"
+        self.assertTrue(json.loads(self.call(client, "health"))["ok"])
+        marker = self.release / ".local" / "previous"
+        marker.write_text("old")
+        other = self.work / "second"
+        other.mkdir()
+        self.call(client, "vault", "reindex", "--vault-root", other)
+        self.assertEqual(len(list((self.release / ".local").glob("*.idx"))), 2)
+        same = client.stat().st_ino
+        self.deploy()
+        self.assertEqual(client.stat().st_ino, same)
+        self.deploy("--replace")
+        self.assertFalse(marker.exists())
+        self.verify_watcher(client)
+        (saved,) = self.work.glob(".separate release.rollback-*")
+        self.assertEqual((saved / ".local/previous").read_text(), "old")
+        self.call(
+            sys.executable,
+            "-B",
+            REPO / "scripts/install.py",
+            "rollback",
+            "--home",
+            self.release,
+            "--backup",
+            saved,
+        )
+        self.assertEqual(marker.read_text(), "old")
+        self.assertTrue(json.loads(self.call(client, "health"))["ok"])
+
+    def verify_watcher(self, client):
+        # Run only a foreground supervisor against the isolated copy. The test
+        # never creates a LaunchAgent or changes the user's current installation.
+        log = self.work / "foreground.log"
+        with (
+            log.open("wb") as err,
+            subprocess.Popen(
+                [client, "watch", "--stable-ms", "60", "--debounce-ms", "40"],
+                stderr=err,
+                stdout=subprocess.DEVNULL,
+                cwd=self.work,
+                env=self.env,
+            ) as proc,
+        ):
+
+            def wait(count):
+                deadline = time.monotonic() + 10
+                while log.read_bytes().count(b"reconciliation complete") < count:
+                    self.assertIsNone(proc.poll(), log.read_text())
+                    self.assertLess(time.monotonic(), deadline, log.read_text())
+                    time.sleep(0.04)
+
+            try:
+                wait(1)
+                self.note.write_text("afterchange")
+                wait(2)
+                rows = json.loads(self.call(client, "search", "afterchange"))["data"][
+                    "items"
+                ]
+                self.assertEqual([row["path"] for row in rows], ["one.md"])
+                self.note.write_text("sample")
+                wait(3)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    raise
+
+    def test_refuse_damaged_stale_and_preview_generations(self):
+        self.deploy()
+        before = (self.release / ".local/vault.idx").read_bytes()
+        self.index.write_bytes(before[:-1] + bytes([before[-1] ^ 1]))
+        self.deploy("--replace", ok=False)
+        self.index.write_bytes(before)
+        self.note.write_text("has changed")
+        self.deploy("--replace", ok=False)
+        self.call(
+            TAO,
+            *self.flags,
+            "vault",
+            "reindex",
+            "--ocr-mode",
+            "quick",
+            "--pdf-pages",
+            "512",
+            "--ocr-pages",
+            "512",
+        )
+        self.deploy("--replace", ok=False)
+        self.assertEqual((self.release / ".local/vault.idx").read_bytes(), before)
+        self.assertFalse(list(self.work.glob(".separate release.rollback-*")))
 
 
 if __name__ == "__main__":

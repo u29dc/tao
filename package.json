@@ -1,0 +1,15 @@
+{
+    "name": "tao",
+    "private": true,
+    "scripts": {
+        "build": "make -j3 all",
+        "util:build": "make -j3 all",
+        "util:format:check": "make format-check",
+        "util:lint": "make lint",
+        "util:types": "make types",
+        "util:test": "make test test-release",
+        "util:audit": "make audit",
+        "util:check": "make -j3 all && make verify-all",
+        "util:clean": "make clean"
+    }
+}

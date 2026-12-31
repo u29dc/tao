@@ -10,6 +10,9 @@ import time
 from collections import defaultdict, deque
 from pathlib import Path
 
+from control import BLOOD
+
+sys.path.insert(0, str(BLOOD / "scripts"))
 import parity
 
 
@@ -81,8 +84,8 @@ def verify_routes(exe, vault, index, paths, edges, forward, reverse):
     return len(cases), n
 
 
-def verify(exe, vault, index):
-    paths, edges = parity.blood(index, vault)
+def verify(exe, vault, index, baseline):
+    paths, edges = parity.blood(baseline, vault)
     forward = defaultdict(set)
     reverse = defaultdict(set)
     for a, b in edges:
@@ -154,9 +157,10 @@ if __name__ == "__main__":
         type=Path,
         default=Path(__file__).resolve().parents[1] / "build/tao",
     )
+    parser.add_argument("--baseline", type=Path, required=True)
     args = parser.parse_args()
     try:
-        verify(args.binary, args.live_vault.resolve(), args.index)
+        verify(args.binary, args.live_vault.resolve(), args.index, args.baseline)
     except (
         ValueError,
         KeyError,

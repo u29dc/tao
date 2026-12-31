@@ -18,13 +18,24 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "vision_pool.hpp"
 namespace {
 constexpr size_t maxFile = 256u << 20, maxText = 4u << 20, maxBatch = 6144;
 constexpr CGFloat longEdge = 1900;
 dispatch_semaphore_t recognition;
 bool rapid = false;
 NSMutableDictionary<NSData *, NSString *> *recognized;
+NSMutableDictionary<NSData *, dispatch_group_t> *pending;
 size_t cacheBytes = 0;
+
+// Keep a bound on simultaneous Vision requests independently of PDF rendering.
+unsigned visionSlots() {
+    const char *value = getenv("TAO_VISION_SLOTS");
+    if (!value || !*value) return rapid ? 10 : 8;
+    char *end = nullptr;
+    long slots = strtol(value, &end, 10);
+    return !*end && slots > 0 && slots <= 12 ? (unsigned)slots : 0;
+}
 // Fail with the reserved split status before a batch can monopolise Vision.
 std::atomic<unsigned> pageBudget{0};
 
@@ -71,6 +82,7 @@ NSString *scan(CGPDFPageRef page) {
     size_t w = std::max(1., round(box.size.width * scale)), h = std::max(1., round(box.size.height * scale));
     if (CGPDFPageGetRotationAngle(page) % 180) std::swap(w,h);
     CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
+    if (!gray) return nil;
     CGContextRef ctx = CGBitmapContextCreate(nullptr,w,h,8,w,gray,kCGImageAlphaNone);
     CGColorSpaceRelease(gray);
     if (!ctx) return nil;
@@ -87,19 +99,40 @@ NSString *scan(CGPDFPageRef page) {
     } key = {(uint32_t)w, (uint32_t)h, {}};
     CC_SHA256(CGBitmapContextGetData(ctx), (CC_LONG)(w*h), key.digest);
     NSData *idKey = [NSData dataWithBytes:&key length:sizeof key];
-    @synchronized(recognized) {
-        NSString *hit = recognized[idKey];
-        if (hit) { CGContextRelease(ctx); return hit; }
-    }
-    CGImageRef img = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-    NSString *out = recognize(img);
-    if (img) CGImageRelease(img);
-    if (out) @synchronized(recognized) {
-        if (cacheBytes + out.length < (8u << 20) && recognized.count < 8192) {
-            recognized[idKey] = out;
-            cacheBytes += out.length;
+    // Identical pages in different PDFs can arrive together. Only their
+    // first owner spends a Vision slot. Wait outside the dictionary lock.
+    dispatch_group_t ticket;
+    for (;;) {
+        @synchronized(recognized) {
+            NSString *hit = recognized[idKey];
+            if (hit) { CGContextRelease(ctx); return hit; }
+            ticket = pending[idKey];
+            if (!ticket) {
+                ticket = dispatch_group_create();
+                dispatch_group_enter(ticket);
+                pending[idKey] = ticket;
+                break;
+            }
         }
+        dispatch_group_wait(ticket, DISPATCH_TIME_FOREVER);
+    }
+    NSString *out = nil;
+    CGImageRef img = rapid ? CGBitmapContextCreateImage(ctx) : nullptr;
+    dispatch_semaphore_wait(recognition, DISPATCH_TIME_FOREVER);
+    @try {
+        out = rapid ? recognize(img) : lanes::run(ctx);
+    } @finally {
+        dispatch_semaphore_signal(recognition);
+        if (img) CGImageRelease(img);
+        CGContextRelease(ctx);
+        @synchronized(recognized) {
+            if (out && cacheBytes + out.length < (8u << 20) && recognized.count < 8192) {
+                recognized[idKey] = out;
+                cacheBytes += out.length;
+            }
+            [pending removeObjectForKey:idKey];
+        }
+        dispatch_group_leave(ticket);
     }
     return out;
 }
@@ -187,6 +220,7 @@ NSDictionary *extract(NSData *data, int limit, int scanLimit) {
         static_cast<const char *>(data.bytes), (int)data.length));
     if (!doc || doc->is_locked() || doc->pages() < 1) return nil;
     auto provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+    if (!provider) return nil;
     CGPDFDocumentRef raw = CGPDFDocumentCreateWithProvider(provider);
     CGDataProviderRelease(provider);
     std::unique_ptr<CGPDFDocument,decltype(&CGPDFDocumentRelease)> pdf(raw,CGPDFDocumentRelease);
@@ -218,6 +252,8 @@ NSDictionary *extract(NSData *data, int limit, int scanLimit) {
         if (page) links(page,urls,partial);
         else partial = true;
     }
+    // Release Poppler font and page data before any queue waits.
+    doc.reset();
     if (!done) return nil;
     auto ocr = [NSMutableArray array];
     if (raw && scanLimit && needsScan.any()) {
@@ -231,15 +267,11 @@ NSDictionary *extract(NSData *data, int limit, int scanLimit) {
             if (!needsScan.test(i-1)) continue;
             while (ocr.count < (NSUInteger)i-1) [ocr addObject:@""];
             auto page = CGPDFDocumentGetPage(raw,i);
-            NSString *s;
-            dispatch_semaphore_wait(recognition,DISPATCH_TIME_FOREVER);
-            @try {
-                s = page ? scan(page) : nil;
-                if (!s && page && retries) {
-                    --retries;
-                    s = scan(page);
-                }
-            } @finally { dispatch_semaphore_signal(recognition); }
+            NSString *s = page ? scan(page) : nil;
+            if (!s && page && retries) {
+                --retries;
+                s = scan(page);
+            }
             size += [s lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
             if (size > maxText) { partial = true; break; }
             if (!s) partial = true;
@@ -248,15 +280,43 @@ NSDictionary *extract(NSData *data, int limit, int scanLimit) {
     }
     return record(text,urls.array,ocr,partial);
 }
+// Rust can begin the more expensive portable retry while Vision continues.
+// This hint contains no text. The consumer checks the completed JSON row
+// before accepting a retry, so a failed or split batch cannot publish results.
+size_t retryHint(NSDictionary *row) {
+    NSArray *pages = row[@"ocr"];
+    if (!pages.count || [row[@"truncated"] boolValue]) return 0;
+    auto whitespace = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    if ([row[@"text"] stringByTrimmingCharactersInSet:whitespace].length) return 0;
+    for (NSString *page in pages)
+        if ([page stringByTrimmingCharactersInSet:whitespace].length) return 0;
+    return pages.count;
+}
+
+void publishHint(size_t id, size_t count) {
+    if (count && (printf("!%zu:%zu\n", id, count) < 0 || fflush(stdout))) _exit(4);
+}
+
+int pageCount(const char *s) {
+    if (!*s || strspn(s, "0123456789") != strlen(s)) return -1;
+    long n = strtol(s, nullptr, 10);
+    return n >= 0 && n <= 512 ? static_cast<int>(n) : -1;
+}
 } // namespace
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc == 2 && !strcmp(argv[1], "vision")) {
+            alarm(350);
+            return lanes::worker(recognize);
+        }
         if (argc != 4) return 2;
         rapid = !strcmp(argv[1],"quick");
         if (!rapid && strcmp(argv[1],"pdf") && strcmp(argv[1],"image")) return 2;
         bool image = !strcmp(argv[1],"image");
-        int limit = atoi(argv[2]), ocr = atoi(argv[3]);
+        int limit = pageCount(argv[2]), ocr = pageCount(argv[3]);
+        const char *stream = getenv("TAO_STREAM_RETRY");
+        bool hints = !image && stream && !strcmp(stream, "1");
         if (limit < 1 || limit > 512 || ocr < 0 || ocr > limit) return 2;
         // Give a large batch a chance to finish as smaller frames. A timed
         // out single input still fails and preserves the previous snapshot.
@@ -272,7 +332,10 @@ int main(int argc, char **argv) {
         auto rows = [NSMutableArray array];
         for (NSUInteger i=0; i<paths.count; ++i) [rows addObject:NSNull.null];
         recognized = [NSMutableDictionary dictionary];
-        recognition = dispatch_semaphore_create(rapid ? 8 : 2);
+        pending = [NSMutableDictionary dictionary];
+        unsigned slots = visionSlots();
+        if (!slots || (!rapid && slots > lanes::maxLanes)) return 2;
+        recognition = dispatch_semaphore_create(slots);
         std::vector<size_t> order(paths.count), sizes(paths.count);
         std::iota(order.begin(),order.end(),0);
         for (size_t i=0; i<paths.count; ++i) {
@@ -283,6 +346,13 @@ int main(int argc, char **argv) {
                 (size_t)info.st_size <= maxFile) sizes[i]=info.st_size;
         }
         std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){ return sizes[a]>sizes[b]; });
+        // If a duplicate arrives before its owner finishes, send both
+        // hints together. Otherwise its shared pixels may be evicted by
+        // the portable recognizer before the final JSON array arrives.
+        std::vector<std::vector<size_t>> followers(paths.count);
+        auto *waiting = followers.data();
+        std::vector<size_t> retryCounts(paths.count);
+        size_t *retries = retryCounts.data();
         const size_t *ids = order.data();
         __block size_t next = 0;
         const size_t lanes = std::min<size_t>(image ? 3 : 12,paths.count);
@@ -306,24 +376,38 @@ int main(int argc, char **argv) {
                             NSData *key = [NSData dataWithBytes:digest length:sizeof digest];
                             @synchronized(rows) {
                                 NSNumber *owner = owners[key];
-                                if (owner) { rows[i] = owner; continue; }
+                                if (owner) {
+                                    rows[i] = owner;
+                                    if (hints) {
+                                        size_t id = owner.unsignedIntegerValue;
+                                        if (rows[id] == NSNull.null) waiting[id].push_back(i);
+                                        else publishHint(i, retries[id]);
+                                    }
+                                    continue;
+                                }
                                 owners[key] = @(i);
                             }
                         }
                         if (bytes) row = image ? imageRecord(bytes) : extract(bytes,limit,ocr);
                     } catch (...) { row = nil; }
                 } @catch (NSException *) { row = nil; }
+                if (hints) retries[i] = retryHint(row);
                 NSData *out = [NSJSONSerialization dataWithJSONObject:row ?: record(@"",@[],@[],true) options:0 error:nil];
                 @synchronized(rows) {
                     total += out.length;
                     if (total > (120u << 20) || !out) _exit(3);
                     rows[i] = out;
+                    if (retries[i]) {
+                        publishHint(i, retries[i]);
+                        for (size_t alias : waiting[i]) publishHint(alias, retries[i]);
+                    }
                 }
             }
         });
         for (NSUInteger i=0; i<rows.count; i++) {
             if (![rows[i] isKindOfClass:NSNumber.class]) continue;
-            NSData *payload = rows[[rows[i] unsignedIntegerValue]];
+            NSUInteger owner = [rows[i] unsignedIntegerValue];
+            NSData *payload = rows[owner];
             total += payload.length;
             if (total > (120u << 20)) return 3;
             rows[i] = payload;

@@ -1,0 +1,29 @@
+[package]
+name = "tao"
+version = "0.3.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+crc32fast = "1.5"
+miniz_oxide = "0.9"
+libc = "0.2"
+serde = {version="1", features=["derive"]}
+serde_json = {version="1", features=["raw_value","preserve_order"]}
+unicode-normalization = "0.1"
+zstd = {version="0.13",default-features = false, features = ["thin"]}
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+strip = true
+panic = "abort"
+opt-level = "s"
+overflow-checks = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.speed]
+inherits = "release"
+opt-level = 3

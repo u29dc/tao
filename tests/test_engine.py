@@ -57,11 +57,18 @@ class Engine(unittest.TestCase):
             pdf.write_bytes(native())
         self.build("--pdf-pages", "2")
         encoded = self.idx.read_bytes()
-        pdf_section = struct.unpack_from("<Q", encoded, 72)[0]
-        a, b = struct.unpack_from("<QQ", encoded, pdf_section + 5 * 8)
-        self.assertEqual(
-            encoded[pdf_section + a : pdf_section + b], struct.pack("<BBQ", 255, 2, 3)
-        )
+        from compression import zstd
+
+        self.assertEqual(encoded[:8], b"TAORS005")
+        count = struct.unpack_from("<I", encoded, 8)[0]
+        sizes = [
+            struct.unpack_from("<I", encoded, 16 + i * 12)[0] for i in range(count)
+        ]
+        start = 16 + count * 12 + sum(sizes[:7])
+        refs = zstd.decompress(encoded[start : start + sizes[7]])
+        self.assertEqual(len(refs), 6 * 12)
+        self.assertNotEqual(refs[36:48], bytes(12))
+        self.assertEqual(refs[36:48] * 3, refs[36:])
         copies[0].unlink()
         (self.root / "00.md").write_text("[[f.pdf]]")
         copies[1].write_bytes(native("Brook"))
@@ -342,7 +349,7 @@ print(json.dumps([dict(text='\\f', ocr=[''], links=['https://example.invalid'], 
 
     @unittest.skipUnless(WORKER.is_file(), "Installed macOS layout")
     def test_private_install_and_separate_roots(self):
-        self.build()
+        self.build("--pdf-pages", "512", "--ocr-pages", "512", "--ocr-mode", "accurate")
         target = self.home / "private installation"
         env = {"HOME": str(self.home), "PATH": os.defpath}
         subprocess.run(

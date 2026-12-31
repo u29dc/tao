@@ -1,0 +1,16 @@
+tao [--toon] [--vault-root DIR] [--index FILE] COMMAND
+  vault refresh --path NOTE | vault reindex [--pdf-pages 0..512] [--ocr-pages 0..512] [--ocr-mode accurate|quick] [--force] [--retry-failed] | health | serve
+  doc read --path FILE [--offset BYTES --max-bytes N --page N --pages N --ocr]
+  base list | base schema|view --path-or-id PATH [--view-name VIEW --as-of YYYY-MM-DD]
+  doc list | search WORDS [--scope PREFIX --ext EXT --snippets --context]
+  graph links|walk|related|evidence --path FILE [--direction all|incoming|outgoing --depth N]
+  graph neighborhood (--path FILE | --from A --to B) [--depth 1..8 --scope DIR --evidence]
+  graph path --from FILE --to FILE [--evidence] | graph audit --kind KIND
+  graph audit --kind health [--from FILE --only notes|attachments|all --limit N --offset N]
+  Kinds: health, disconnected, unreachable, no_incoming, missing, bridges, articulation, issues, unresolved, ambiguous, bad_anchor, unreadable, pdf_reference, needs_ocr, missing_text, ocr_partial, partial_pdf, components, scc, floating, orphans, deadends, inbound-scope
+  meta aliases|tags|properties|headings | task list [--state open|done]
+  validate [PATH] [--recursive] | vault preflight | tools | files list
+  query --from docs|files|task|graph|meta:tags|meta:properties|meta:aliases|base:PATH
+  query --from docs [--query WORDS] [--where PREDICATE] [--sort FIELD:asc|desc] [--select path,title]
+  watch [--debounce-ms N --stable-ms N] (macOS launcher)
+  All queries use a read-only snapshot. Serve accepts one JSON argument array per line.

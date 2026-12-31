@@ -1,6 +1,6 @@
 # Tao
 
-Read a vault, search its attachments and trace connections back to the source. Tao is a read-only CLI written in Blood. Its local index holds search terms, graph edges, evidence, file revisions and cached PDF text. All processing stays on the machine.
+Read a vault, search its attachments and trace connections back to the source. Tao is a read-only Rust CLI for local Markdown and document collections. Its local index holds search terms, graph edges, evidence, file revisions and cached PDF text. All processing stays on the machine.
 
 [Build and install](#build-and-install) · [Background updates](#updates-and-compatibility) · [Agent guide](AGENTS.md)
 
@@ -32,32 +32,35 @@ Commands return a JSON envelope with `ok` and either `data` or `error`. Add `--t
 REQUESTS
 ```
 
-Sessions hold a single snapshot. `vault preflight` detects inventory and revision changes. The reader checks for index replacement and ignore-rule changes between input chunks. When stale, let the watcher finish or run `vault reindex` separately, then restart the reader. Keep requests under 1 MiB. Root switches, reindexing and TOON output are unavailable within a session.
+An open session reloads the snapshot when its base or edit file changes. It refuses queries after a change to the ignore rules until the next successful index. Use `vault preflight` to check for external file changes. Keep requests under 1 MiB. Reindexing, root switches and TOON output are unavailable within a session.
 
 ## Build and install
 
-Use a checkout outside the vault. The full build targets Apple Silicon macOS with Xcode Command Line Tools. Bootstrap verifies a pinned Blood 0.0.28 archive before extraction into `.local/bin`. Use Python 3.11 or newer for verification and installation.
+Use an Apple Silicon Mac, the Xcode Command Line Tools, a current stable Rust toolchain with Clippy and rustfmt, and Python 3.14+ for the verification suite. Keep the checkout and private index outside the vault.
 
 ```sh
 brew install poppler qpdf tesseract ruff shellcheck
-make bootstrap
-make -j3
-make verify
+cargo install cargo-audit --locked  # once, if missing
+bun run util:check
 ```
 
-`make verify` runs type and lint checks, release and integration tests, guard mode, AddressSanitizer, UndefinedBehaviorSanitizer, Python and shell checks, and macOS signature checks. Without a local Poppler development library only the portable PDF path is built. The macOS installer requires all three binaries.
+`bun run util:check` builds the release CLI and both native helpers, verifies their ad hoc macOS signatures, checks formatting, lints and types, tests the workspace in debug and release, runs the Python integration suite and audits Cargo.lock. The audit refreshes the RustSec advisory database. No JavaScript dependencies, Blood installation or live vault are required. The command leaves the installation and watcher untouched.
+
+Use `make -j3 all && make verify-all` without Bun. For a build alone run `bun run build`. Clean local build products with `bun run util:clean`. Apple Vision may compile a model on first use. Keep that cost separate from repeat extraction times.
 
 ```sh
 V="/absolute/path/to/your/vault"
-I="$PWD/.local/vault.idx"
-./tao --vault-root "$V" --index "$I" vault reindex --pdf-pages 512 --ocr-pages 512
+mkdir -p -m 700 .local
+I="$PWD/.local/accurate.idx"
+./tao --vault-root "$V" --index "$I" vault reindex --pdf-pages 512 --ocr-pages 512 --ocr-mode accurate
 ./tao --vault-root "$V" --index "$I" vault preflight
+python3 -B scripts/verify_index.py "$I"
 python3 -B scripts/install.py install --vault-root "$V" --index "$I"
 python3 -B scripts/install.py watch
 "$HOME/.tools/tao/tao" health
 ```
 
-Point a PATH wrapper at `$HOME/.tools/tao/tao` or add its directory to PATH. Keep the launcher alongside its `build` and `.local` directories. The installer checks signatures, ownership and freshness. When migrating an older installation, back it up, stop its daemon and add `--replace` to the install command. On upgrades use `--index "$HOME/.tools/tao/.local/vault.idx"` to retain the current snapshot, then restart the service with `watch`. Use `status` or `unwatch` to inspect or disable the login agent.
+Put `$HOME/.tools/tao` on PATH or point a wrapper at its launcher. Keep the relative layout intact. The installer accepts only current, local, accurate 512/512 snapshots. For an upgrade, build a new index at a fresh path and add `--replace` to the install command. It pauses a managed watcher, exchanges installations atomically and verifies the new release before resuming. Save the reported backup path. Use `python3 -B scripts/install.py rollback --backup "$BACKUP"` to exchange them again. Use `status` or `unwatch` to inspect or disable the login agent.
 
 Explicit `--vault-root` and `--index` take precedence. The launcher reads `TAO_VAULT_ROOT` and `TAO_INDEX`, falling back to `.local/vault-root` and `.local/vault.idx`. Other roots receive separate hashed snapshot filenames if no index is specified. The core binary accepts `TAO_BLOOD_INDEX` for direct invocation.
 
@@ -99,7 +102,7 @@ Use the full vault-relative path of your home note. The health report shows tota
 
 New indexes default to `--pdf-pages 0`. Explicit PDF reads still work. A full configuration indexes up to 512 pages per document. `--ocr-pages N` selects pages 1 through N within the native window. Blank pages within the window go to OCR, including scans among text pages. The macOS worker also checks suspicious text layers. For example, a scanned page with just a digital page number keeps the number and gains a separate searchable OCR layer. Limits and mode persist across refreshes.
 
-Tao reads a subset of classic PDFs directly in Blood. For other layouts and scans, a local Objective-C++ worker uses Poppler for text, Core Graphics for page drawing and annotations, and Apple Vision for English OCR. Tao retries a failed Vision request once, up to two retries per PDF. If a whole scan returns empty, Tao retries the selected pages with local Tesseract. The portable reader also uses Tesseract. Image OCR runs only on request. PDF actions and URLs are never executed.
+Tao reads a subset of classic PDFs directly in Rust. For other layouts and scans, a local Objective-C++ worker uses Poppler for text, Core Graphics for page drawing and annotations, and Apple Vision for English OCR. A bounded pool of helper processes recognises independent pages. Exact duplicate inputs and rasters share work in a batch. Tao retries failed Vision calls once, with a limit of two retries per PDF. If a whole scan returns empty, Tao retries the selected pages with local Tesseract. The portable reader also uses Tesseract. Image OCR runs only on request. PDF actions and URLs are never executed.
 
 ```sh
 ./tao doc read --path "Source.pdf" --page 14 --pages 3
@@ -125,8 +128,30 @@ Switching modes reprocesses PDFs. Omit the flag to keep the snapshot's current m
 
 ## Updates and compatibility
 
-- `./tao watch` runs in the foreground. The login agent runs it in the background. Events trigger a debounced rescan after files settle. A periodic sweep catches missed events.
-- An exclusive writer rechecks size, identity, change and modification times, and inventory before atomic publication. Updates reuse unchanged records and remap IDs, then resolve connections against current paths and aliases. `--retry-failed` retries missing, truncated or incomplete PDF extractions while retaining successful records. `--force` bypasses re-use.
-- The scanner respects root `.taoignore` rules and skips symlinks and internal directories. Snapshots contain private material. Keep them outside the vault and only open trusted local indexes. `--no-pii` restricts snippets but cannot anonymise filenames or arbitrary content.
-- `src/processors.blood` owns the adapter registry. The native helpers handle macOS events and page processing. Adding a format requires an explicit adapter and tests. Vault files cannot register executables.
-- Former Rust clients should check fields and flags against `tools`. This release implements a subset of the document query language and Base interpreter. It replaces the socket daemon with `serve` over standard input and output. The original SQLite database remains separate.
+`./tao watch` runs the FSEvents supervisor in the foreground. It debounces changes, waits for stable revisions, retries uncertain writes and schedules periodic scans. A fresh inventory catches renames, deletes and file copies. A single writer publishes only after a second revision check. Omit page flags on routine refreshes. `--force` bypasses reuse and `--retry-failed` revisits failed or incomplete extraction.
+
+Small Markdown edits with stable names, aliases and anchors use a generation-bound overlay. More than 32 changed notes or a namespace change triggers a rebuild with unchanged PDF rows reused. The optional `vault refresh --path NOTE` checks a known path only. Use `vault preflight` for whole-vault freshness. `scripts/verify_index.py` independently checks the directory, checksums, sorted identities, graph against citations and deduplicated PDF references in a compacted snapshot. Run it on a fresh snapshot without a pending overlay.
+
+The scanner honours root `.taoignore` rules and skips symlinks and internal directories. Keep local snapshots, overlays and benchmark outputs private. Only open trusted indexes. `--no-pii` suppresses snippets. Filenames and context can still identify people. The engine never executes a document as a plugin. Its Rust code forbids unsafe blocks. Native dependencies, the watcher, image decoders and OCR helpers remain separate safety boundaries.
+
+The on-disk format is TAORS005. Build fresh when moving from Blood or the older SQLite release. The CLI implements the documented table subset of Obsidian Bases. Existing Blood command forms work with the new release. The old Rust daemon and SQLite format are historical interfaces.
+
+## Reproduce the comparison
+
+Run `scripts/cold.sh "$V"` for two independent extractions. It stores the snapshots and measurements in a new private directory. For comparisons, prepare a separate local copy of the historical control once. These optional commands use Git history and the original pinned compiler installer.
+
+```sh
+mkdir -m 700 .local/blood
+git archive f2001a7c54db24090ced4be07b907e9da9f02512 | tar -xf - -C .local/blood
+make -C .local/blood bootstrap
+make -C .local/blood -j3
+python3 -B scripts/scale_check.py --size 12000 --rounds 3
+python3 -B scripts/scale_check.py --size 100000 --rounds 1
+```
+
+For a real comparison, build both snapshots on unchanged files with identical page windows. Use a fresh private path for each. Supply the Blood snapshot as `--baseline`, the Rust snapshot as `--index` and the same physical root as `--vault-root` to the following tools.
+
+- `scripts/parity_check.py --terms` compares files, graph directions, source counts, pages and postings. Exit 1 means a difference, including extra content. Exit 2 means the comparison failed.
+- `scripts/queries.py` separates process launch, pipelined requests and round trips. `scripts/session_memory.py` records peak RSS.
+- `scripts/warm.py` alters only private copies of revision stamps. `scripts/check_links.py` verifies every directed row and sampled paths. The latter uses `--live-vault` for the root.
+- `scripts/profiles.py` compares optimisations without OCR after `cargo build --profile speed --locked`. `scripts/build_cost.py` times clean and incremental builds using pinned revisions and a populated Cargo cache.

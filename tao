@@ -1,62 +1,76 @@
 #!/bin/sh
-# Only this trusted installation may supply helper binaries. Vault paths are data.
+# Resolve every executable relative to this release. Never search for another Tao.
 set -eu
 umask 077
 PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
-case $0 in
-    /*) base=${0%/*} ;;
-    *) base=$(CDPATH='' cd -P "${0%/*}" && pwd) ;;
-esac
+die() { printf 'tao: %s\n' "$1" >&2; exit 2; }
+case $0 in */*) base=${0%/*} ;; *) base=. ;; esac
+base=$(CDPATH='' cd -P -- "${base:-/}" && pwd)
 state="$base/.local"
+[ ! -L "$state" ] && [ ! -L "$base/build" ] || die 'Unsafe installation'
+for file in "$base/build/tao" "$base/build/tao-pages"; do
+    [ -x "$file" ] && [ ! -L "$file" ] || die 'Run make to build Tao and its helpers'
+done
+export TAO_PAGES="$base/build/tao-pages" OMP_THREAD_LIMIT=1
+case ${1:-} in
+    ""|--help) exec "$base/build/tao" --help ;;
+    --version) exec "$base/build/tao" --version ;;
+esac
+
 default=
 if [ -r "$state/vault-root" ]; then
+    [ ! -L "$state/vault-root" ] || die 'Unsafe vault configuration'
     IFS= read -r default < "$state/vault-root"
 fi
-TAO_VAULT_ROOT=${TAO_VAULT_ROOT:-$default}
-root=$TAO_VAULT_ROOT
-previous=
+root=${TAO_VAULT_ROOT:-$default}
 index=${TAO_INDEX:-${TAO_BLOOD_INDEX:-}}
+# Remove global overrides before forwarding arguments. All other tokens remain
+# literal and in their original order, including spaces and wildcard characters.
+need='' have_root='' have_index='' literal=''
 for argument do
-    case $previous in
-        --vault-root) root=$argument ;;
-        --index) index=$argument ;;
-    esac
-    previous=$argument
+    shift
+    if [ -n "$literal" ]; then
+        literal=''
+        set -- "$@" "$argument"
+    elif [ -n "$need" ]; then
+        case $argument in ""|--*) die "Missing value for $need" ;; esac
+        case $need in
+            --vault-root) root=$argument ;;
+            --index) index=$argument ;;
+        esac
+        need=
+    else
+        case $argument in
+            --path|--from|--to) literal=1; set -- "$@" "$argument" ;;
+            --vault-root) [ -z "$have_root" ] || die 'Duplicate --vault-root'; have_root=1; need=$argument ;;
+            --index) [ -z "$have_index" ] || die 'Duplicate --index'; have_index=1; need=$argument ;;
+            *) set -- "$@" "$argument" ;;
+        esac
+    fi
 done
+[ -z "$need" ] || die "Missing value for $need"
+root=$(CDPATH='' cd -P -- "${root:-.}" && pwd)
+case ${1:-}:${2:-} in
+    tools:*|validate:*|--toon:tools|--toon:validate) index=${index:-$state/vault.idx} ;;
+    watch:--help) index="$state/vault.idx" ;;
+esac
 if [ -z "$index" ]; then
-    [ -d "$state" ] || mkdir -p "$state"
-    if [ -n "$default" ] && [ "$root" = "$default" ]; then
+    case "$state/" in "$root/"*) die 'Specify a private --index outside the vault' ;; esac
+    [ "$root" != / ] || die 'Choose a vault directory'
+    [ -d "$state" ] || mkdir "$state"
+    if [ "$root" = "$default" ]; then
         index="$state/vault.idx"
     else
-        canon=$(CDPATH='' cd -P -- "${root:-.}" && pwd)
-        key=$(printf '%s' "$canon" | shasum -a 256)
+        key=$(printf %s "$root" | /usr/bin/shasum -a 256)
         index="$state/${key%% *}.idx"
     fi
 fi
-TAO_BLOOD_INDEX=$index
-TAO_VAULT_ROOT=${TAO_VAULT_ROOT:-.}
-export TAO_VAULT_ROOT TAO_BLOOD_INDEX
-unset TAO_PAGES
-if [ -x "$base/build/tao-pages" ]; then
-    TAO_PAGES="$base/build/tao-pages"
-    export TAO_PAGES
-fi
-export OMP_THREAD_LIMIT=1
 if [ "${1:-}" = watch ]; then
     shift
-    [ -x "$base/build/tao-watch" ] || { echo 'Watcher requires the macOS build.' >&2; exit 2; }
-    set -- "$@" --launcher "$base/tao"
-    have_root=0
-    have_index=0
-    for argument do
-        case $argument in
-            --vault-root) have_root=1 ;;
-            --index) have_index=1 ;;
-        esac
-    done
-    if [ "$have_root" = 0 ]; then set -- "$@" --vault-root "${root:?Set TAO_VAULT_ROOT}"; fi
-    if [ "$have_index" = 0 ]; then set -- "$@" --index "$index"; fi
-    exec "$base/build/tao-watch" "$@"
+    watcher="$base/build/tao-watch"
+    [ -x "$watcher" ] && [ ! -L "$watcher" ] || die 'Watcher requires the macOS build'
+    if [ "${1:-}" = --help ]; then exec "$watcher" --help; fi
+    exec "$watcher" --launcher "$base/tao" --vault-root "$root" --index "$index" "$@"
 fi
-exec "$base/build/tao" "$@"
+exec "$base/build/tao" --vault-root "$root" --index "$index" "$@"

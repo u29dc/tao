@@ -1,4 +1,4 @@
-// macOS foreground supervisor. The Blood CLI remains the only snapshot writer.
+// macOS foreground supervisor. The Rust CLI remains the only snapshot writer.
 // One serial queue owns all state, including child reaping and shutdown.
 #define _DARWIN_C_SOURCE
 #include <CoreServices/CoreServices.h>
@@ -336,6 +336,7 @@ int main(int argc, char **argv) {
     CFStringRef root = CFStringCreateWithFileSystemRepresentation(NULL, w.root);
     if (!root) return USAGE;
     CFArrayRef paths = CFArrayCreate(NULL, (const void **)&root, 1, &kCFTypeArrayCallBacks);
+    if (!paths) { CFRelease(root); return TEMPFAIL; }
     w.stream = FSEventStreamCreate(NULL, events, NULL, paths, kFSEventStreamEventIdSinceNow, 0.05,
         kFSEventStreamCreateFlagWatchRoot | kFSEventStreamCreateFlagFileEvents |
         kFSEventStreamCreateFlagNoDefer);
