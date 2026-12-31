@@ -1,0 +1,62 @@
+#!/bin/sh
+# Only this trusted installation may supply helper binaries. Vault paths are data.
+set -eu
+umask 077
+PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+case $0 in
+    /*) base=${0%/*} ;;
+    *) base=$(CDPATH='' cd -P "${0%/*}" && pwd) ;;
+esac
+state="$base/.local"
+default=
+if [ -r "$state/vault-root" ]; then
+    IFS= read -r default < "$state/vault-root"
+fi
+TAO_VAULT_ROOT=${TAO_VAULT_ROOT:-$default}
+root=$TAO_VAULT_ROOT
+previous=
+index=${TAO_INDEX:-${TAO_BLOOD_INDEX:-}}
+for argument do
+    case $previous in
+        --vault-root) root=$argument ;;
+        --index) index=$argument ;;
+    esac
+    previous=$argument
+done
+if [ -z "$index" ]; then
+    [ -d "$state" ] || mkdir -p "$state"
+    if [ -n "$default" ] && [ "$root" = "$default" ]; then
+        index="$state/vault.idx"
+    else
+        canon=$(CDPATH='' cd -P -- "${root:-.}" && pwd)
+        key=$(printf '%s' "$canon" | shasum -a 256)
+        index="$state/${key%% *}.idx"
+    fi
+fi
+TAO_BLOOD_INDEX=$index
+TAO_VAULT_ROOT=${TAO_VAULT_ROOT:-.}
+export TAO_VAULT_ROOT TAO_BLOOD_INDEX
+unset TAO_PAGES
+if [ -x "$base/build/tao-pages" ]; then
+    TAO_PAGES="$base/build/tao-pages"
+    export TAO_PAGES
+fi
+export OMP_THREAD_LIMIT=1
+if [ "${1:-}" = watch ]; then
+    shift
+    [ -x "$base/build/tao-watch" ] || { echo 'Watcher requires the macOS build.' >&2; exit 2; }
+    set -- "$@" --launcher "$base/tao"
+    have_root=0
+    have_index=0
+    for argument do
+        case $argument in
+            --vault-root) have_root=1 ;;
+            --index) have_index=1 ;;
+        esac
+    done
+    if [ "$have_root" = 0 ]; then set -- "$@" --vault-root "${root:?Set TAO_VAULT_ROOT}"; fi
+    if [ "$have_index" = 0 ]; then set -- "$@" --index "$index"; fi
+    exec "$base/build/tao-watch" "$@"
+fi
+exec "$base/build/tao" "$@"

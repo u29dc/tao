@@ -1,0 +1,413 @@
+namespace tao.resolve
+
+/// File IDs are offsets into the caller's path vector. No filesystem lookup occurs here.
+pub const UNRESOLVED: u64 = std.u64.MAX
+pub const AMBIGUOUS: u64 = std.u64.MAX - 1
+pub const EXTERNAL: u64 = std.u64.MAX - 2
+
+/// Keep the lexical winner on a tie for callers emulating Tao's discovery order.
+@derive(Copy)
+pub struct Match {
+    pub id: u64 = UNRESOLVED,
+    pub count: u64 = 0,
+    pub tied: bool = false,
+    priv distance: u64 = std.u64.MAX,
+}
+
+// Most keys have one match. Allocate a list only for collisions.
+priv struct Bucket {
+    first: u64,
+    rest: Vec<u64> = [],
+}
+
+priv struct File {
+    path: str,
+    start: u64,
+    depth: u64,
+}
+
+pub struct Resolver {
+    priv files: Vec<File>,
+    priv full: Map<str, Bucket>,
+    priv base: Map<str, Bucket>,
+    priv aliases: Map<str, Bucket>,
+}
+
+priv fn append(mut table: Map<str, Bucket>, key: view str, id: u64, dedup: bool) {
+    if table.modify(key, { mut b =>
+        if !dedup || (b.first != id && !b.rest.contains(id)) { b.rest.push(id) }
+    }) { return }
+    table.insert(key.to_owned(), Bucket { first: id })
+}
+
+// Canonical equivalence matters on macOS, where directory enumeration may expose NFD.
+priv fn decompose(mut out: Vec<std.text.Char>, c: std.text.Char) {
+    match std.text.decompose(c) {
+        .Some(.Pair(a, b)) => {
+            decompose(mut out, a)
+            decompose(mut out, b)
+        }
+        .Some(.Single(v)) => decompose(mut out, v)
+        .None => {
+            let at = out.len()
+            out.push(c)
+            let cc = std.text.combining_class(c)
+            if cc == 0 { return }
+            while at > 0 && std.text.combining_class(out[at - 1]) > cc {
+                out[at] = out[at - 1]
+                at -= 1
+            }
+            out[at] = c
+        }
+    }
+}
+
+pub fn nfc(s: str) -> str {
+    if std.text.is_ascii(s) { return s.clone() }
+    let chars: Vec<std.text.Char> = Vec.with_capacity(s.len())
+    for c in s.chars() { decompose(mut chars, c) }
+    let start: u64 = 0
+    let n: u64 = 0
+    let last: u8 = 0
+    for i in 0..chars.len() {
+        let c = chars[i]
+        let cc = std.text.combining_class(c)
+        if n > 0 && (last == 0 || last < cc) {
+            if std.text.compose(chars[start], c) is .Some(v) {
+                chars[start] = v
+                continue
+            }
+        }
+        if cc == 0 { start = n }
+        chars[n] = c
+        last = cc
+        n += 1
+    }
+    let out = ""
+    for i in 0..n { std.text.push_char(mut out, chars[i]) }
+    out
+}
+
+priv fn strip_md(s: view str) -> view str {
+    if s.len() >= 3 && std.bytes.eq_ignore_ascii_case(s, s.len() - 3, s.len(), ".md") {
+        return s[0..s.len() - 3]
+    }
+    s
+}
+
+priv fn canonical(s: str) -> str {
+    if s.contains("\\") { return nfc(s.replace("\\", "/")) }
+    nfc(s)
+}
+
+pub fn build(paths: [str]) -> Resolver {
+    let r = Resolver {
+        files: Vec.with_capacity(paths.len()),
+        full: Map.with_capacity(paths.len()),
+        base: Map.with_capacity(paths.len()),
+        aliases: Map.new(),
+    }
+    for id in 0..paths.len() {
+        let path = canonical(paths[id].trim())
+        let key = strip_md(path)
+        let start = if std.bytes.rfind_byte(key, '/') is .Some(at) { at + 1 } else { 0 }
+        let depth = std.bytes.count_byte(key, '/')
+        append(mut r.full, key, id, false)
+        append(mut r.base, key[start..key.len()], id, false)
+        r.files.push(File { path, start, depth })
+    }
+    r
+}
+
+pub fn add_alias(mut r: Resolver, alias: str, id: u64) {
+    let key = canonical(alias.trim())
+    if !key.is_empty() && id < r.files.len() { append(mut r.aliases, key, id, true) }
+}
+
+priv fn distance(a: File, b: File) -> u64 {
+    let common: u64 = 0
+    for i in 0..std.num.min(a.start, b.start) {
+        if a.path.byte(i) != b.path.byte(i) { break }
+        if a.path.byte(i) == '/' { common += 1 }
+    }
+    a.depth + b.depth - 2 * common
+}
+
+priv fn precedes(a: str, b: str) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let x = std.text.ascii_lower(a.byte(i))
+        let y = std.text.ascii_lower(b.byte(i))
+        if x != y { return x < y }
+    }
+    if a.len() == b.len() { a < b } else { a.len() < b.len() }
+}
+
+priv fn consider(r: Resolver, source: u64, id: u64, mut best: Match) {
+    if id == best.id { return }
+    best.count += 1
+    let d = if source < r.files.len() { distance(r.files[source], r.files[id]) } else { 0 }
+    if d < best.distance {
+        best.id = id
+        best.distance = d
+        best.tied = false
+    } else if d == best.distance {
+        best.tied = true
+        if precedes(r.files[id].path, r.files[best.id].path) { best.id = id }
+    }
+}
+
+priv fn pick(r: Resolver, source: u64, items: view Bucket, exact: view str, mut best: Match) {
+    if exact.is_empty() || r.files[items.first].path == exact {
+        consider(r, source, items.first, mut best)
+    }
+    for id in items.rest {
+        if exact.is_empty() || r.files[id].path == exact {
+            consider(r, source, id, mut best)
+        }
+    }
+}
+
+priv fn by_path(r: Resolver, source: u64, path: view str, wiki: bool, mut best: Match) {
+    if path == ".." || path.starts_with("../") || path.starts_with("/") { return }
+    if r.full.get_view_str(strip_md(path)) is .Some(items) {
+        if wiki { pick(r, source, items, "", mut best) }
+        else { pick(r, source, items, path, mut best) }
+    }
+}
+
+priv fn is_external(s: view str) -> bool {
+    if s.starts_with("//") || s.starts_with("\\\\") { return true }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ':' { return i > 0 }
+        if !std.text.is_ascii_alnum(c) && c != '+' && c != '-' && c != '.' { return false }
+    }
+    false
+}
+
+// The scanner removes display text and fragments before this point. Encoded
+// delimiters become literal filename characters and are never reparsed.
+priv fn markdown_key(raw: view str) -> str fails { std.Malformed } {
+    let end = raw.find("?") ?? raw.len()
+    let s: view str = raw[0..end]
+    if !s.contains("%") { return s.to_owned() }
+    let out = ""
+    std.enc.push_percent_decode(mut out, s)?
+    out
+}
+
+// A normalized path can only end in one basename. With a small bucket,
+// compare slices against the source prefix instead of constructing every
+// possible ancestor path. Large buckets use the full path table below.
+priv fn match_suffix(r: Resolver, source: u64, prefix: u64, key: view str,
+                     wiki: bool, id: u64, mut best: Match) {
+    let path = r.files[id].path
+    let candidate: view str = if wiki { strip_md(path) } else { path }
+    if !candidate.ends_with(key) { return }
+    let n = candidate.len() - key.len()
+    if n > prefix || (!wiki && n != prefix) { return }
+    if n > 0 && (candidate.byte(n - 1) != '/' ||
+                 !r.files[source].path.starts_with(candidate[0..n])) { return }
+    consider(r, source, id, mut best)
+}
+
+priv fn suffix(r: Resolver, source: u64, prefix: u64, token: view str,
+               wiki: bool, mut best: Match) -> bool {
+    let stem = strip_md(token)
+    let start = if std.bytes.rfind_byte(stem, '/') is .Some(at) { at + 1 } else { 0 }
+    let .Some(items) = r.base.get_view_str(stem[start..stem.len()]) else { return true }
+    if items.rest.len() > 7 { return false }
+    let key: view str = if wiki { stem } else { token }
+    match_suffix(r, source, prefix, key, wiki, items.first, mut best)
+    for id in items.rest { match_suffix(r, source, prefix, key, wiki, id, mut best) }
+    true
+}
+
+priv fn find_target(r: Resolver, source: u64, key: view str, wiki: bool) -> Match {
+    let best = Match {}
+    if key == "." || key == ".." || key.is_empty() || key.contains("\0") || key.contains("\n") || key.contains("\r") {
+        return best
+    }
+    if key.starts_with("/") {
+        let path = std.path.normalize(key[1..key.len()].clone())
+        by_path(r, source, path, wiki, mut best)
+        return best
+    }
+    let prefix = if source < r.files.len() { r.files[source].start } else { 0 }
+    if wiki && !key.contains("/") {
+        if r.base.get_view_str(strip_md(key)) is .Some(items) {
+            if items.rest.is_empty() { return Match { id: items.first, count: 1 } }
+            if items.rest.len() > 7 && source < r.files.len() {
+                let local = "${r.files[source].path[0..prefix]}$key"
+                by_path(r, source, local, true, mut best)
+                if best.count > 0 {
+                    best.count = 1 + items.rest.len()
+                    return best
+                }
+            }
+            pick(r, source, items, "", mut best)
+        }
+    } else if std.path.is_normalized(key) && !key.starts_with("../") &&
+              suffix(r, source, prefix, key, wiki, mut best) {
+        if !wiki { return best }
+    } else if !wiki || key.starts_with("./") || key.starts_with("../") {
+        let path = if prefix == 0 { std.path.normalize(key.to_owned()) }
+            else { std.path.normalize("${r.files[source].path[0..prefix]}$key") }
+        by_path(r, source, path, wiki, mut best)
+        return best
+    } else {
+        // Probe each exact candidate instead of scanning a frequent basename.
+        if std.path.is_normalized(key) { by_path(r, source, key, true, mut best) }
+        else { by_path(r, source, std.path.normalize(key.to_owned()), true, mut best) }
+        let end = prefix
+        while end > 0 {
+            let parent: view str = r.files[source].path[0..end]
+            let full = "${parent}$key"
+            if std.path.is_normalized(full) { by_path(r, source, full, true, mut best) }
+            else { by_path(r, source, std.path.normalize(full), true, mut best) }
+            end = if std.bytes.rfind_byte(parent[0..end - 1], '/') is .Some(at) { at + 1 } else { 0 }
+        }
+    }
+    if best.count == 0 && !key.contains("/../") {
+        if r.aliases.get_view_str(key) is .Some(items) {
+            pick(r, source, items, "", mut best)
+        }
+    }
+    best
+}
+
+/// Source is an index into build(paths), or UNRESOLVED for a vault-wide lookup.
+/// An empty target represents a fragment-only link within a known document.
+pub fn lookup_detail(r: Resolver, source: u64, target: str, wiki: bool) -> Match {
+    let token = std.text.trim_view(target)
+    if token.is_empty() {
+        if source < r.files.len() { return Match { id: source, count: 1, distance: 0 } }
+        return Match {}
+    }
+    if is_external(token) { return Match { id: EXTERNAL } }
+    if std.text.is_ascii(token) && !token.contains("\\") &&
+       (wiki || (!token.contains("?") && !token.contains("%"))) {
+        return find_target(r, source, token, wiki)
+    }
+    if wiki { return find_target(r, source, canonical(target.trim()), true) }
+    let decoded = markdown_key(token) ?? ""
+    find_target(r, source, canonical(decoded), false)
+}
+
+priv fn lookup(r: Resolver, source: u64, target: str, wiki: bool) -> u64 {
+    let result = lookup_detail(r, source, target, wiki)
+    if result.tied { AMBIGUOUS } else { result.id }
+}
+
+test "NFC resolves combining marks" {
+    assert nfc("café") == "café"
+    assert nfc("Ǻ") == "Ǻ"
+    assert nfc("한") == "한"
+    assert nfc("Å") == "Å"
+}
+
+test "wiki basenames prefer closest file and qualify equal choices" {
+    let r = build(["a/b/source.md", "a/b/target.md", "target.md", "a/bis/target.md",
+                   "a/b/nested/f.md", "a/x.md", "a/b/other/f.md", "a/b/other/f.pdf"])
+    assert lookup(r, 0, "target", true) == 1
+    assert lookup_detail(r, 0, "target.md", true).count == 3
+    assert lookup(r, 0, "Target", true) == UNRESOLVED
+    assert lookup(r, 0, "/target", true) == 2
+    assert lookup(r, 0, "./target", true) == 1
+    assert lookup(r, 0, "../../target.md", true) == 2
+    assert lookup(r, 0, "../x", true) == 5
+    assert lookup(r, 0, "f", true) == AMBIGUOUS
+    assert lookup_detail(r, 0, "f", true).id == 4
+    assert lookup(r, 0, "b/nested/f", true) == 4
+    assert lookup(r, 0, "a/b/other/f.pdf", true) == 7
+    assert lookup(r, 0, "other\\f.pdf", true) == 7
+    assert lookup(r, 0, "b/other/f", false) == UNRESOLVED
+}
+
+test "markdown requires exact paths and decodes only once" {
+    let r = build(["a/source.md", "a/paper #2.pdf", "a/paper %232.pdf",
+                   "target.md", "a/target.md", "a/Tax 100%.pdf", "a/é.md"])
+    assert lookup(r, 0, "./paper%20%232.pdf?download=1", false) == 1
+    assert lookup(r, 0, "paper%20%25232.pdf", false) == 2
+    assert lookup(r, 0, "../target.md", false) == 3
+    assert lookup(r, 0, "/target.md", false) == 3
+    assert lookup(r, 0, "target", false) == UNRESOLVED
+    assert lookup(r, 0, "target.md", false) == 4
+    assert lookup(r, 0, "Tax 100%.pdf", true) == 5
+    assert lookup(r, 0, "Tax 100%.pdf", false) == UNRESOLVED
+    assert lookup(r, 0, "Tax%20100%25.pdf", false) == 5
+    assert lookup(r, 0, "e%CC%81.md", false) == 6
+    assert lookup(r, 0, "é", true) == 6
+    assert lookup(r, 0, "", false) == 0
+    assert lookup(r, 99, "", true) == UNRESOLVED
+}
+
+test "external URLs and traversal cannot become local files" {
+    let r = build(["a/source.md", "target.md", "a/tmp.md"])
+    assert lookup(r, 0, "https://example.test/target.md", false) == EXTERNAL
+    assert lookup(r, 0, "//example.test/x", false) == EXTERNAL
+    assert lookup(r, 0, "mailto:b@example.test", false) == EXTERNAL
+    assert lookup(r, 0, "file:///target.md", false) == EXTERNAL
+    assert lookup(r, 0, "/../target.md", false) == UNRESOLVED
+    assert lookup(r, 0, "../../target.md", false) == UNRESOLVED
+    assert lookup(r, 0, "../../target", true) == UNRESOLVED
+    assert lookup(r, 0, "%2E%2E/%2e%2e/target.md", false) == UNRESOLVED
+    assert lookup(r, 0, "%00target.md", false) == UNRESOLVED
+    assert lookup(r, 0, "%ff", false) == UNRESOLVED
+}
+
+test "aliases are whole values with lower priority than paths" {
+    let r = build(["from.md", "a/book.MD", "b/book.md", "index.md"])
+    add_alias(mut r, "Reading, list", 1)
+    add_alias(mut r, "Reading, list", 1)
+    add_alias(mut r, "index", 2)
+    assert lookup(r, 0, "Reading, list", true) == 1
+    assert lookup_detail(r, 0, "Reading, list", true).count == 1
+    assert lookup(r, 0, "Reading", true) == UNRESOLVED
+    assert lookup(r, 0, "Reading, list", false) == UNRESOLVED
+    assert lookup(r, 0, "index", true) == 3
+    assert lookup(r, 0, "a/book", true) == 1
+    assert lookup(r, 0, "a/book.md", false) == UNRESOLVED
+    add_alias(mut r, "Reading, list", 2)
+    assert lookup(r, 0, "Reading, list", true) == AMBIGUOUS
+}
+
+test "large collision buckets use exact directory keys and honor root scope" {
+    let r = build(["a/b/source.md", "a/b/index.md", "a/index.md", "index.md",
+                   "c/index.md", "d/index.md", "e/index.md", "f/index.md",
+                   "g/index.md", "h/index.md", "i/index.md", "a/b/c/index.md"])
+    assert lookup(r, 0, "index", true) == 1
+    assert lookup_detail(r, 0, "index", true).count == 11
+    assert lookup(r, 0, "index.md", false) == 1
+    assert lookup(r, 0, "a/index", true) == 2
+    assert lookup(r, 0, "c/index", true) == 11
+    assert lookup_detail(r, 0, "c/index", true).count == 2
+    assert lookup(r, 0, "/c/index", true) == 4
+    assert lookup(r, UNRESOLVED, "index", true) == AMBIGUOUS
+    assert lookup(r, UNRESOLVED, "c/index", true) == 4
+}
+
+test "subset basename path requires complete segments and exact prefix" {
+    let r = build(["a/b/from.md", "a/docs/m.md", "x/docs/m.md", "a/b/notdocs/t.md",
+                   "a/bis/docs/n.md", "a/b/docs/m.md", "ab/file.pdf", "a/m.md"])
+    assert lookup(r, 0, "docs/t", true) == UNRESOLVED
+    assert lookup(r, 0, "docs/n", true) == UNRESOLVED
+    assert lookup(r, 0, "docs/m", true) == 5
+    assert lookup_detail(r, 0, "docs/m", true).count == 2
+    assert lookup(r, 0, "docs/m.md", false) == 5
+    assert lookup(r, 0, "../docs/m.md", false) == 1
+    assert lookup(r, 0, "a/m.md", false) == UNRESOLVED
+    assert lookup(r, 0, "file.pdf", false) == UNRESOLVED
+    assert lookup(r, 0, "file.pdf", true) == 6
+}
+
+test "exact Markdown targets preserve literal delimiters" {
+    let r = build(["from.md", "a+b.md", "%20.md", "what?.md", "a#b.md", "paper", "paper.md"])
+    assert lookup(r, 0, "a+b.md", false) == 1
+    assert lookup(r, 0, "%2520.md", false) == 2
+    assert lookup(r, 0, "what%3F.md", false) == 3
+    assert lookup(r, 0, "a%23b.md", false) == 4
+    assert lookup(r, 0, "paper", false) == 5
+    assert lookup(r, 0, "paper.md", false) == 6
+    assert lookup(r, 0, "paper", true) == AMBIGUOUS
+}

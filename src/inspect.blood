@@ -1,0 +1,137 @@
+namespace tao
+
+priv fn tools() -> str {
+    let names: Vec<str> = [
+        "health", "config show", "vault open", "vault reindex", "vault preflight",
+        "search", "doc read", "doc list", "files list", "graph links", "graph evidence",
+        "graph neighborhood", "graph walk", "graph path", "graph related", "graph audit", "task list",
+        "meta aliases", "meta tags", "meta properties", "meta headings",
+        "base list", "base schema", "base view", "validate", "query", "serve"
+    ]
+    "{\"commands\":${std.json.encode(names)},\"help\":${quoted(HELP)},\"version\":\"0.2.0\",\"processors\":[\"markdown\",\"base\",\"canvas\",\"text\",\"pdf\",\"image_ocr_on_request\",\"inventory\"],\"vault_writes\":false}"
+}
+
+priv fn verify_source(root: str, names: [u8], n: u64, stamps: [u8]) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let paths = tao.inventory.scan(root)?
+    if paths.len() != n || !same_revision(stamps, n, control_stamp(root)?) { return false }
+    let b = std.bytes.Bytes.new()
+    for i in 0..n {
+        if std.bytes.cmp(paths[i], part(names, i)?) != .Equal { return false }
+        let stat = std.sys.Fs.lstat(std.path.join(root, paths[i]))?
+        if stat.kind != .File { return false }
+        b.clear()
+        stamp(mut b, stat)
+        if !same_revision(stamps, i, b) { return false }
+    }
+    true
+}
+
+priv fn validate_scope(root: str, r: Request, limit: u64)
+    -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let scope = r.args.get(1) ?? opt(r, "--path")
+    let prefix = if scope == "." { "" } else { scope.clone() }
+    let count: u64 = 0
+    let invalid: u64 = 0
+    let diagnostics: Vec<str> = []
+    // Validate from disk even if the watcher has not published this edit yet.
+    for path in tao.inventory.scan(root)? {
+        if !scope_matches(path, prefix) { continue }
+        if path != prefix && !r.opts.contains("--recursive") &&
+            (std.path.parent(path) ?? "") != prefix { continue }
+        let base = path.ends_with(".base")
+        if !base && !is_md(path) { continue }
+        let source = read_utf8(tao.inventory.safe_path(root, path)?)?
+        let errors = tao.validation.diagnose(source, base)
+        count += 1
+        if !errors.is_empty() {
+            invalid += 1
+            if diagnostics.len() < limit {
+                diagnostics.push("{\"path\":${quoted(path)},\"errors\":${std.json.encode(errors)}}")
+            }
+        }
+    }
+    check(count > 0, 0)?
+    "{\"checked\":$count,\"invalid\":$invalid,\"diagnostics\":[${std.text.join(diagnostics, ",")}]}"
+}
+
+priv fn extension(r: Request) -> str {
+    let value = std.text.ascii_lower_str(opt(r, "--ext"))
+    if value.starts_with(".") { value[1..].clone() } else { move value }
+}
+
+// Accept only command-specific flags. A client that asks for a narrower
+// view must never receive an unfiltered result because the flag was ignored.
+priv fn valid_options(r: Request) -> bool {
+    if r.args.is_empty() || r.args.len() > 2 { return false }
+    let cmd = r.args[0]
+    let sub = r.args.get(1) ?? ""
+    let list = sub == "list" && (cmd == "doc" || cmd == "files" || cmd == "base")
+    let meta = cmd == "meta" || cmd == "task"
+    let graph = cmd == "graph"
+    let near = graph && sub == "neighborhood"
+    let search = cmd == "search"
+    let base_view = (cmd == "base" && sub == "view") || (cmd == "query" && opt(r, "--from").starts_with("base:"))
+    let read = cmd == "doc" && sub == "read"
+    let reindexing = cmd == "vault" && sub == "reindex"
+    if search {
+        let q = r.opts.contains("--query")
+        let exact = r.opts.contains("--path")
+        if (r.args.len() == 2 && (q || exact)) || (r.args.len() == 1 && q == exact) { return false }
+        let kind = opt(r, "--kind")
+        if kind != "" && kind != "all" && kind != "files" && kind != "docs" { return false }
+        if kind == "docs" && r.opts.contains("--ext") && extension(r) != "md" { return false }
+    }
+    if r.opts.contains("--state") {
+        let s = opt(r, "--state")
+        if s != "open" && s != "done" && s != "all" { return false }
+    }
+    if cmd == "query" {
+        let src = opt(r, "--from")
+        if r.opts.contains("--path") && src != "graph" { return false }
+        if (src == "graph" || base_view) && (r.opts.contains("--query") || r.opts.contains("--scope")) { return false }
+    }
+    if cmd == "health" || cmd == "serve" || cmd == "tools" { if r.args.len() != 1 { return false } }
+    if cmd == "validate" && r.args.len() == 2 && r.opts.contains("--path") { return false }
+    for key in r.opts.keys_view() {
+        let allowed = match key {
+            "--toon" => cmd != "serve",
+            "--no-pii" => search && !r.opts.contains("--include-pii") && !r.opts.contains("--snippets"),
+            "--include-pii" => search && !r.opts.contains("--no-pii"),
+            "--index" | "--vault-root" => true,
+            "--force" | "--retry-failed" | "--pdf-pages" | "--ocr-pages" | "--ocr-mode" | "--dry-run" => reindexing,
+            "--view-name" | "--as-of" => base_view,
+            "--path-or-id" => base_view || (cmd == "base" && sub == "schema"),
+            "--path" => (graph && sub != "audit" && sub != "path") || read || search || cmd == "validate" || cmd == "query",
+            "--from" => near || (graph && sub == "path") || cmd == "query" ||
+                (graph && sub == "audit" && (opt(r, "--kind") == "unreachable" || opt(r, "--kind") == "health")),
+            "--to" => near || (graph && sub == "path"),
+            "--depth" => near || (search && r.opts.contains("--context")) || (graph && sub == "walk"),
+            "--direction" => graph && (sub == "walk" || sub == "path" || sub == "links"),
+            "--scope" => near || list || meta || search || cmd == "query" ||
+                (graph && sub == "audit"),
+            "--where" | "--sort" | "--select" =>
+                cmd == "query" && opt(r, "--from") == "docs" && !opt(r, key).trim().is_empty(),
+            "--query" => meta || search || cmd == "query",
+            "--limit" => base_view || list || meta || search || (graph && sub != "path") || cmd == "validate" || cmd == "query",
+            "--offset" => base_view || list || meta || search || (graph && sub != "path") || read || cmd == "query",
+            "--kind" => search || (graph && (sub == "evidence" || sub == "audit")),
+            "--include-non-md" => graph && sub == "audit",
+            "--only" => graph && sub == "audit" && !r.opts.contains("--include-non-md") &&
+                !opt(r, "--only").is_empty() && match opt(r, "--kind") {
+                    "bridges" | "articulation" | "missing_text" | "ocr_partial" => false,
+                    _ => true,
+                },
+            "--evidence" => near || (graph && sub == "path"),
+            "--snippets" => search && !r.opts.contains("--path"),
+            "--context" => search,
+            "--ext" => search || cmd == "files",
+            "--state" => cmd == "task" || (cmd == "query" && (opt(r, "--from") == "tasks" || opt(r, "--from") == "task")),
+            "--recursive" => cmd == "validate",
+            "--max-bytes" | "--ocr" | "--page" | "--pages" | "--revision" => read,
+            _ => false,
+        }
+        if !allowed { return false }
+    }
+    true
+}

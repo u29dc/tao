@@ -1,0 +1,181 @@
+namespace tao
+
+// Scope and type select paths, never edges. In particular a note with a
+// backlink from a different folder has a backlink even in a scoped audit.
+priv struct AuditWindow {
+    scope: str
+    only: str
+    root: str = ""
+    offset: u64
+    limit: u64
+}
+
+priv fn audit_window(r: Request, kind: str, offset: u64, limit: u64) -> AuditWindow fails { std.Malformed } {
+    let notes = kind == "orphans" || kind == "deadends" || kind == "inbound-scope" || kind == "no_incoming"
+    let only = if r.opts.contains("--only") { opt(r, "--only") }
+        else if notes && !r.opts.contains("--include-non-md") { "notes" } else { "all" }
+    check(only == "notes" || only == "attachments" || only == "all", 0)?
+    let size = if kind == "health" && !r.opts.contains("--limit") { 3 } else { limit }
+    let root = opt(r, "--from")
+    if kind == "unreachable" || r.opts.contains("--from") { check(!root.is_empty(), 0)? }
+    AuditWindow { scope: opt(r, "--scope"), only, root, offset, limit: size }
+}
+
+priv fn audit_match(w: AuditWindow, path: str) -> bool {
+    scope_matches(path, w.scope) && (w.only == "all" || is_md(path) == (w.only == "notes"))
+}
+
+priv struct AuditPage {
+    items: Vec<str> = []
+    total: u64 = 0
+}
+
+priv fn take_row(mut page: AuditPage, w: AuditWindow) -> bool {
+    let take = page.total >= w.offset && page.items.len() < w.limit
+    page.total += 1
+    take
+}
+
+// Skip path decoding outside the requested page when there is no filter.
+priv fn add_node(names: [u8], id: u64, w: AuditWindow, mut page: AuditPage) fails { std.Malformed } {
+    if w.only == "all" && w.scope.is_empty() {
+        if take_row(mut page, w) { page.items.push("{\"path\":${quoted(name_at(names, id)?)}}") }
+    } else {
+        let path = name_at(names, id)?
+        if audit_match(w, path) && take_row(mut page, w) { page.items.push("{\"path\":${quoted(path)}}") }
+    }
+}
+
+priv fn node_page(names: [u8], g: tao.graph.Graph, w: AuditWindow, kind: str)
+    -> str fails { std.Malformed } {
+    let ids = match kind {
+        "deadends" => tao.graph.deadends(g),
+        "inbound-scope" | "no_incoming" => tao.graph.no_incoming(g),
+        _ => tao.graph.orphans(g),
+    }
+    let page = AuditPage {}
+    for id in ids { add_node(names, id, w, mut page)? }
+    as_list(page.items, page.total)
+}
+
+// A directed cycle can have a backlink on every member and still be
+// unreachable from the chosen entry point. Traverse before filtering.
+priv fn unreachable_files(names: [u8], g: tao.graph.Graph, w: AuditWindow) -> str fails { std.Malformed } {
+    let n = g.out_offsets.len() - 1
+    let start = find_id(names, n, w.root)?
+    check(start < n, 0)?
+    let seen = Vec.filled<bool>(n, false)
+    for visit in tao.graph.walk(g, start, .Out, n, n) { seen[visit.id] = true }
+    let page = AuditPage {}
+    for id in 0..n {
+        if !seen[id] { add_node(names, id, w, mut page)? }
+    }
+    as_list(page.items, page.total)
+}
+
+// Components are in first-path order. The first largest group wins ties.
+// Report the size of the whole group and show only matching paths.
+priv fn component_pages(names: [u8], g: tao.graph.Graph, w: AuditWindow, kind: str, all_notes: u64)
+    -> str fails { std.Malformed } {
+    let groups = if kind == "scc" { tao.graph.strong_components(g) } else { tao.graph.components(g) }
+    let largest: u64 = 0
+    let main: u64 = 0
+    for i in 0..groups.len() {
+        if groups[i].len() > largest { largest = groups[i].len(); main = i }
+    }
+    let grouped = kind == "health"
+    let components = AuditPage {}
+    let outside = AuditPage {}
+    let full = w.only == "all" && w.scope.is_empty()
+    let notes = if full { all_notes } else { 0 }
+    let files: u64 = 0
+    for i in 0..groups.len() {
+        let group = groups[i]
+        let first = files
+        let sample: Vec<str> = []
+        let show = kind != "disconnected" && components.total >= w.offset && components.items.len() < w.limit
+        let list_outside = i != main && (grouped || kind == "disconnected")
+        let sample_count = if !show { 0 } else if grouped { 1 } else { 10 }
+        if full && !list_outside {
+            files += group.len()
+            sample = names_for(names, group.view_of()[..std.num.min(group.len(), sample_count)])?
+        } else {
+            for id in group {
+                let path = name_at(names, id)?
+                if !audit_match(w, path) { continue }
+                files += 1
+                if grouped && !full && is_md(path) { notes += 1 }
+                if sample.len() < sample_count { sample.push(path.clone()) }
+                if list_outside && take_row(mut outside, w) {
+                    outside.items.push("{\"path\":${quoted(path)},\"component_size\":${group.len()}}")
+                }
+            }
+        }
+        if files > first && take_row(mut components, w) && show {
+            let meta = if grouped { ",\"matched\":${files-first},\"main\":${i == main}" } else { "" }
+            components.items.push("{\"size\":${group.len()},\"sample\":${std.json.encode(sample)}$meta}")
+        }
+    }
+    if kind == "disconnected" { return as_list(outside.items, outside.total) }
+    let sets = as_list(components.items, components.total)
+    if !grouped { return sets }
+    check(notes <= files, 0)?
+    let detached = as_list(outside.items, outside.total)
+    "\"files\":$files,\"notes\":$notes,\"attachments\":${files-notes},\"largest_component\":$largest,\"components\":$sets,\"disconnected\":$detached"
+}
+
+// Reuse the persisted evidence rows verbatim. One scan populates all
+// issue pages, preserving the source line, target, fragment and status.
+priv fn audit_evidence(data: [u8], w: AuditWindow, status: str, grouped: bool)
+    -> str fails { std.Malformed } {
+    let keys: Vec<str> = ["missing", "ambiguous", "bad_anchor", "pdf_reference", "needs_ocr", "partial_pdf", "unreadable"]
+    let pages: Vec<AuditPage> = []
+    for i in 0..(if grouped { keys.len() } else { 1 }) { pages.push(AuditPage {}) }
+    let at: u64 = 0
+    while at < data.len() {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        if end == start { continue }
+        let row = data[start..end]
+        let obj = std.json.Cursor.new(row)
+        check((obj.raw() ?? fail std.Malformed { at: start }).len() == row.len(), start)?
+        let path = (obj.field("path") ?? fail std.Malformed { at: start }).as_str() ?? fail std.Malformed { at: start }
+        if !audit_match(w, path) { continue }
+        let state = (obj.field("status") ?? fail std.Malformed { at: start }).as_str() ?? fail std.Malformed { at: start }
+        let bucket: u64 = 0
+        if grouped {
+            let key = if state == "unresolved" { "missing" } else { state.clone() }
+            while bucket < keys.len() && keys[bucket] != key { bucket += 1 }
+            check(bucket < keys.len(), start)?
+        } else if status == "link_issues" {
+            if state != "bad_anchor" && state != "ambiguous" && state != "unresolved" { continue }
+        } else if !status.is_empty() && status != state { continue }
+        if take_row(mut pages[bucket], w) { pages[bucket].items.push(std.text.from_utf8_slice(row)?) }
+    }
+    if !grouped { return as_list(pages[0].items, pages[0].total) }
+    let fields: Vec<str> = []
+    for i in 0..keys.len() {
+        fields.push("\"${keys[i]}\":${as_list(pages[i].items, pages[i].total)}")
+    }
+    std.text.join(fields, ",")
+}
+
+priv fn graph_health(d: [u8], names: [u8], g: tao.graph.Graph, w: AuditWindow)
+    -> str fails { std.Malformed } {
+    let traversal = if w.root.is_empty() { "" } else {
+        ",\"from\":${quoted(w.root)},\"unreachable\":${unreachable_files(names, g, w)?}"
+    }
+    let groups = component_pages(names, g, w, "health", count_of(d, 1))?
+    let floating = node_page(names, g, w, "floating")?
+    let sources = node_page(names, g, w, "no_incoming")?
+    let sinks = node_page(names, g, w, "deadends")?
+    let issues = audit_evidence(section(d, ISSUES)?, w, "", true)?
+    "{\"scope\":${quoted(w.scope)},\"only\":\"${w.only}\",\"offset\":${w.offset},\"limit\":${w.limit},$groups,\"floating\":$floating,\"no_incoming\":$sources,\"deadends\":$sinks,$issues$traversal}"
+}
+
+test "audit evidence rejects malformed and unknown issue records" {
+    let w = AuditWindow { only: "all", scope: "", offset: 0, limit: 0 }
+    for row in ["{}", "{", "{\"path\":\"x\",\"status\":\"unknown\"}"] {
+        assert (try audit_evidence(row, w, "", true)).is_err()
+    }
+}

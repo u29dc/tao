@@ -1,0 +1,148 @@
+namespace tao
+
+// A process boundary isolates platform frameworks. Never accept executable
+// paths from document content or from a serve request.
+priv fn pages_binary() -> str needs { std.sys.Env } fails { std.Malformed } {
+    let path = std.sys.Env.var("TAO_PAGES") ?? ""
+    check(path.is_empty() || (path.starts_with("/") && !path.contains("\0")), 0)?
+    path
+}
+
+priv fn run_worker(bin: str, mode: str, files: Vec<str>, pages: u64, ocr: u64) -> Vec<CachedPdf>
+    needs { std.sys.Process } fails { std.Malformed, std.sys.IoError } {
+    if files.is_empty() { return [] }
+    check(!bin.is_empty() && files.len() <= 6144, 0)?
+    let input = std.json.encode(files)
+    check(input.len() < 8388608, 0)?
+    let cmd = std.sys.command(bin)
+    cmd.args = [mode.clone(), "$pages", "$ocr"]
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(cmd, opts)?
+    if (try child.write_all(input)) is .Err(e) { child.abort(); fail e }
+    child.close_stdin()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_some(mut buf) catch { err => { child.abort(); fail err } }
+        if buf.len() > 134217728 { child.abort(); fail std.Malformed { at: 0 } }
+        if n == 0 { break }
+    }
+    let status = child.wait()?
+    // The worker reserves exit 3 for output, page or time limits. Split only this
+    // condition. Do not retry bad launches or a corrupted response.
+    if status is .Code { code: 3 } && files.len() > 1 {
+        let left: Vec<str> = []
+        let right: Vec<str> = []
+        for i in 0..files.len() {
+            if i < files.len() / 2 { left.push(files[i].clone()) }
+            else { right.push(files[i].clone()) }
+        }
+        let batch = run_worker(bin, mode, left, pages, ocr)?
+        let more = run_worker(bin, mode, right, pages, ocr)?
+        for row in move more { batch.push(move row) }
+        return batch
+    }
+    if !(status is .Code { code: 0 }) { fail std.Malformed { at: 0 } }
+    let records = std.json.decode_bytes<Vec<CachedPdf>>(buf) ?? fail std.Malformed { at: 0 }
+    check(records.len() == files.len(), 0)?
+    for row in records {
+        check(row.text.len() <= 4194304 && row.links.len() <= 1024 && row.ocr.len() <= ocr, 0)?
+    }
+    records
+}
+
+// Try our own text reader on small classic PDFs. Unsupported layouts fall
+// back as a document, never after guessing text for a subset of the pages.
+priv fn simple_pdf(job: PdfJob) -> Option<CachedPdf> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read_regular_bounded_nofollow(job.file, 262144) ?? return .None
+    let doc = tao.pdf.native(b, 1, std.num.min(256, job.pages)) ?? return .None
+    if doc.truncated || doc.text.trim().is_empty() { return .None }
+    if job.ocr > 0 && (has_blank(doc.text, job.ocr) || std.bytes.find(b, 0, b.len(), "/Image") < b.len()) { return .None }
+    .Some(CachedPdf { text: move doc.text, links: move doc.links, truncated: false, ocr: [] })
+}
+
+// Oversized PDFs need the streaming reader. Run that bounded queue
+// alongside the in-memory worker, then restore the original document order.
+priv fn local_batch(bin: str, jobs: [PdfJob], pages: u64, ocr: u64, quick: bool) -> Vec<Option<CachedPdf>>
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError } {
+    let big: Vec<u64> = []
+    for i in 0..jobs.len() { if jobs[i].large { big.push(i) } }
+    if big.is_empty() { return native_batch(bin, jobs, pages, ocr, quick)? }
+    let rest: Vec<PdfJob> = []
+    for job in jobs { if !job.large { rest.push(job.clone()) } }
+    let lanes = std.num.min(3, big.len())
+    let ids: Vec<u64> = []
+    for i in 0..(lanes + 1) { ids.push(i) }
+    let parts: Vec<Option<Vec<Option<CachedPdf>>>> = std.tasks.par_map(ids.view_of()) { id =>
+        if id == 0 {
+            let result: Option<Vec<Option<CachedPdf>>> = try native_batch(bin, rest, pages, ocr, quick)
+            result
+        } else {
+            let rows: Vec<Option<CachedPdf>> = []
+            let i = id - 1
+            while i < big.len() {
+                rows.push(extract_job(jobs[big[i]]))
+                i += lanes
+            }
+            rows.reverse()
+            .Some(move rows)
+        }
+    }
+    let chunks: Vec<Vec<Option<CachedPdf>>> = []
+    for part in move parts { chunks.push(part ?? fail std.Malformed { at: 0 }) }
+    let out: Vec<Option<CachedPdf>> = []
+    let next: u64 = 0
+    for job in jobs {
+        let source = if job.large { 1 + next % lanes } else { 0 }
+        out.push(chunks[source].pop() ?? fail std.Malformed { at: source })
+        if job.large { next += 1 }
+    }
+    out.reverse()
+    out
+}
+
+priv fn native_batch(bin: str, jobs: [PdfJob], pages: u64, ocr: u64, quick: bool) -> Vec<Option<CachedPdf>>
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError } {
+    let slots: Vec<Option<CachedPdf>> = []
+    let todo: Vec<str> = []
+    for job in jobs {
+        let ready: Option<CachedPdf> = if job.prior is .Some(cached) { .Some(cached.clone()) } else { simple_pdf(job) }
+        if ready is .None { todo.push(job.file.clone()) }
+        slots.push(move ready)
+    }
+    let results = run_worker(bin, if quick { "quick" } else { "pdf" }, todo, pages, ocr)?
+    results.reverse()
+    let fallback: Vec<u64> = []
+    for i in 0..slots.len() {
+        if slots[i] is .None {
+            let doc = results.pop() ?? fail std.Malformed { at: i }
+            // A rendered scan can look blank to one recogniser. Preserve
+            // its page grid and links, retry only if no text was recovered.
+            if doc.text.is_empty() { fallback.push(i); continue }
+            if ocr > 0 && doc.text.trim().is_empty() && std.text.join(doc.ocr, "").trim().is_empty() {
+                fallback.push(i)
+            }
+            slots[i] = .Some(move doc)
+        }
+    }
+    // A very large input or a non-standard document may require streaming
+    // via the portable reader. Cap concurrent fallback decoders separately.
+    let start: u64 = 0
+    while start < fallback.len() {
+        let ids = fallback.view_of()[start..std.num.min(fallback.len(), start + 3)]
+        let rows = std.tasks.par_map(ids) { i =>
+            let job = jobs[i].clone()
+            if slots[i] is .Some(native) {
+                job.prior = .Some(native.clone())
+                job.retry = true
+            }
+            extract_job(job)
+        }
+        for row in move rows {
+            slots[fallback[start]] = move row
+            start += 1
+        }
+    }
+    slots.reverse()
+    slots
+}

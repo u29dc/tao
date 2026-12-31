@@ -1,0 +1,7 @@
+Package {
+    name: "tao"
+    version: "0.2.0"
+    entry: "tao.main"
+    src: "src"
+    caps: [.Fs, .Env, .Process, .Stdio, .Scheduler]
+}

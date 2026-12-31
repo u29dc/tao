@@ -1,0 +1,90 @@
+namespace tao.codec
+
+pub const MAX: u64 = 67108864
+priv const MIN: u64 = 256
+
+/// A UTF-8 row cannot begin with 0xff. This lets short and incompressible
+/// rows, empty table entries and earlier snapshots remain byte-for-byte raw.
+/// A compressed row is 0xff 0x01, original u32 LE length, then one complete
+/// RFC 1950 stream with an Adler-32 checksum. Check MAX before publishing.
+pub fn pack(text: str) -> Vec<u8> {
+    if text.len() < MIN || text.len() > MAX { return std.bytes.of_str(text) }
+    let out = compressed(text)
+    if out.len() >= text.len() { return std.bytes.of_str(text) }
+    out
+}
+
+// Binary columns have their own raw marker. Only use this frame when
+// the compressed payload fits the ceiling and improves on the original.
+pub fn compressed(text: [u8]) -> Vec<u8> {
+    if text.len() < MIN || text.len() > MAX { return [] }
+    let out = Vec.with_capacity<u8>(text.len() + 64)
+    out.push(255)
+    out.push(1)
+    out.push_u32_le(text.len().to_u32())
+    let _ = std.compress.deflate.deflate_zlib_level_into(text, 4, mut out)
+    out
+}
+
+/// Limit allocation independently of the claimed length, then require the
+/// entire stream, exact length, valid checksum and UTF-8 before returning.
+pub fn unpack(b: [u8]) -> str fails { std.Malformed } {
+    if b.len() > MAX { fail std.Malformed { at: 0 } }
+    if b.is_empty() || b[0] != 255 { return std.text.from_utf8_slice(b)? }
+    inflate(b)?.into_str()?
+}
+
+pub fn inflate(b: [u8]) -> Vec<u8> fails { std.Malformed } {
+    if b.len() <= 6 || b[0] != 255 || b[1] != 1 { fail std.Malformed { at: 1 } }
+    let expected = b.load_u32_le(2).to_u64()
+    if expected > MAX || expected <= b.len() { fail std.Malformed { at: 2 } }
+    let opts = std.compress.deflate.Options {
+        max_out: expected,
+        size_hint: std.num.min(expected, 65536)
+    }
+    let out = std.compress.deflate.inflate_zlib(b[6..], opts) ?? fail std.Malformed { at: 6 }
+    if out.len() != expected { fail std.Malformed { at: 2 } }
+    out
+}
+
+test "short and empty rows retain their bytes" {
+    assert pack("").is_empty()
+    assert (unpack([]) ?? "error") == ""
+    let raw = "{\"text\":\"Résumé 東京\"}"
+    assert std.bytes.eq(pack(raw), raw)
+    assert (unpack(raw) ?? "") == raw
+}
+
+test "compressed UTF-8 round trip and strict frame checks" {
+    let body = ""
+    for _ in 0..500 { body.push("Résumé 東京, repeated source row.\n") }
+    let row = pack(body)
+    assert row.len() < body.len() && row[0] == 255 && row[1] == 1
+    assert (unpack(row) ?? "") == body
+    for end in 1..row.len() { assert (try unpack(row[..end])).is_err() }
+    let incorrect = row.clone()
+    incorrect.put_u32_le(2, (body.len()-1).to_u32())
+    assert (try unpack(incorrect)).is_err()
+    incorrect.put_u32_le(2, (body.len()+1).to_u32())
+    assert (try unpack(incorrect)).is_err()
+    incorrect.put_u32_le(2, (MAX + 1).to_u32())
+    assert (try unpack(incorrect)).is_err()
+    incorrect = row.clone()
+    incorrect[1] = 2
+    assert (try unpack(incorrect)).is_err()
+    incorrect = row.clone()
+    let last = incorrect.len() - 1
+    incorrect[last] ^= 1
+    assert (try unpack(incorrect)).is_err()
+    row.push(0)
+    assert (try unpack(row)).is_err()
+}
+
+test "independent zlib fixture and invalid decoded UTF-8" {
+    let good: Vec<u8> = [255, 1, 44, 1, 0, 0, 120, 1, 75, 76, 74, 78, 28, 69, 196, 133, 0, 0, 136, 77, 114, 217]
+    let bad: Vec<u8> = [255, 1, 44, 1, 0, 0, 120, 1, 251, 255, 127, 20, 16, 27, 2, 0, 185, 15, 42, 228]
+    let expected = ""
+    for _ in 0..100 { expected.push("abc") }
+    assert (unpack(good) ?? "") == expected
+    assert (try unpack(bad)).is_err()
+}

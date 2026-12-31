@@ -1,0 +1,72 @@
+namespace tao
+
+// Traversal can go against an edge. Always cite the actual source occurrence
+// so an agent can distinguish "links to" from "linked by".
+priv fn witness(data: [u8], to: str) -> str fails { std.Malformed } {
+    let at: u64 = 0
+    while at < data.len() {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        let bytes = data[start..end]
+        let row = std.json.Cursor.new(bytes)
+        let dst = row.field("destination") ?? fail std.Malformed { at: start }
+        if (dst.as_str() ?? fail std.Malformed { at: start }) == to {
+            check((row.raw() ?? fail std.Malformed { at: start }).len() == bytes.len(), start)?
+            return std.text.from_utf8_slice(bytes)?
+        }
+    }
+    ""
+}
+
+priv fn witnesses(d: [u8], ids: [u64], paths: [str], dir: tao.graph.Direction) -> str fails { std.Malformed } {
+    let records = section(d, EVIDENCE)?
+    let rows: Vec<str> = []
+    for i in 1..ids.len() {
+        let row = if dir is .In { "" } else { witness(tao.codec.unpack(part(records, ids[i - 1])?)?, paths[i])? }
+        if row.is_empty() && !(dir is .Out) { row = witness(tao.codec.unpack(part(records, ids[i])?)?, paths[i - 1])? }
+        check(!row.is_empty(), i)?
+        rows.push(move row)
+    }
+    ",\"evidence\":[${std.text.join(rows, ",")}]"
+}
+
+priv fn preview(root: str, d: [u8], id: u64, path: str, q: str) -> str
+    needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let file = tao.inventory.safe_path(root, path)?
+    let before = std.sys.Fs.lstat(file)?
+    let rev = std.bytes.Bytes.new()
+    stamp(mut rev, before)
+    if !same_revision(section(d, STAMPS)?, id, rev) { return ",\"index_current\":false" }
+    let kind = adapter(path)
+    let body = ""
+    let pdf = kind == .Pdf
+    if pdf {
+        let row = pdf_row(section(d, PDFS)?, id)?
+        if row.is_empty() { return "" }
+        let doc = std.json.decode<CachedPdf>(tao.codec.unpack(row)?) ?? fail std.Malformed { at: id }
+        body = if doc.ocr.is_empty() { move doc.text } else {
+            let parts = doc.text.split("\u{c}")
+            for i in 0..std.num.min(parts.len(), doc.ocr.len()) {
+                if parts[i].trim().is_empty() { parts[i] = doc.ocr[i].clone() }
+                else if !doc.ocr[i].trim().is_empty() {
+                    parts[i].push("\n")
+                    parts[i].push(doc.ocr[i].replace("\u{c}", "\n"))
+                }
+            }
+            std.text.join(parts, "\u{c}")
+        }
+    } else if plain(kind) {
+        body = read_utf8(file)?
+        check(std.sys.Fs.lstat(file)? == before, id)?
+    } else { return "" }
+    let hit = tao.search.preview_at(body, q)
+    if hit == body.len() { return "" }
+    let from = body.floor_char_boundary(if hit >= 80 { hit - 80 } else { 0 })
+    let to = body.floor_char_boundary(std.num.min(hit + 160, body.len()))
+    let where = if pdf { "\"page\":${page_count(body[..hit].clone()) + 1}" } else {
+        let line: u64 = 1
+        for i in 0..hit { if body.byte(i) == 10 { line += 1 } }
+        "\"line\":$line"
+    }
+    ",$where,\"snippet\":${quoted(body[from..to].clone())}"
+}

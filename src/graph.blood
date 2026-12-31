@@ -1,0 +1,823 @@
+namespace tao.graph
+
+@derive(Copy)
+pub struct Edge {
+    pub src: u64
+    pub dst: u64
+}
+
+/// Dense IDs follow file order. Row i is offsets[i] .. offsets[i+1].
+/// Keep occurrence-level evidence outside this unique-neighbour index.
+pub struct Graph {
+    pub out_offsets: Vec<u64>
+    pub outgoing: Vec<u64>
+    pub in_offsets: Vec<u64>
+    pub incoming: Vec<u64>
+}
+
+@derive(Copy, Eq)
+pub enum Direction { Out, In, Both }
+
+@derive(Copy, Eq)
+pub struct Visit {
+    pub id: u64
+    pub depth: u64
+    pub parent: u64
+}
+
+// Counts become end offsets. Filling each row backwards leaves start
+// offsets in the same buffer, plus an undisturbed end sentinel.
+priv fn prefix(mut offsets: Vec<u64>) {
+    for i in 1..offsets.len() {
+        let previous = offsets[i - 1]
+        offsets[i] += previous
+    }
+}
+
+// Scatter rows in descending ID order, producing sorted transpose rows.
+priv fn transpose(rows: [u64], ids: [u64], mut offsets: Vec<u64>, mut dst: Vec<u64>) {
+    prefix(mut offsets)
+    let i = rows.len() - 1
+    while i > 0 {
+        i -= 1
+        for k in rows[i]..rows[i + 1] {
+            let v = ids[k]
+            offsets[v] -= 1
+            dst[offsets[v]] = i
+        }
+    }
+}
+
+/// Linear-time CSR construction. Ignore edges to missing IDs. A second
+/// scatter after in-place deduplication builds the matching backlink table.
+pub fn build(n: u64, edges: [Edge]) -> Graph {
+    let outs = Vec.filled<u64>(n + 1, 0)
+    let ins = Vec.filled<u64>(n + 1, 0)
+    for e in edges {
+        if e.src < n && e.dst < n {
+            outs[e.src] += 1
+            ins[e.dst] += 1
+        }
+    }
+    prefix(mut ins)
+    let incoming = Vec.filled<u64>(ins[n], 0)
+    let outgoing = Vec.filled<u64>(ins[n], 0)
+    for e in edges {
+        if e.src < n && e.dst < n {
+            ins[e.dst] -= 1
+            incoming[ins[e.dst]] = e.src
+        }
+    }
+    transpose(ins, incoming, mut outs, mut outgoing)
+    for x in mut ins { x = 0 }
+    let end: u64 = 0
+    for u in 0..n {
+        let start = outs[u]
+        outs[u] = end
+        let last = n
+        for k in start..outs[u + 1] {
+            let v = outgoing[k]
+            if v != last {
+                outgoing[end] = v
+                end += 1
+                ins[v] += 1
+                last = v
+            }
+        }
+    }
+    outs[n] = end
+    incoming.truncate(end)
+    outgoing.truncate(end)
+    transpose(outs, outgoing, mut ins, mut incoming)
+    Graph { out_offsets: outs, outgoing: outgoing, in_offsets: ins, incoming: incoming }
+}
+
+priv fn valid_offsets(rows: [u64], n: u64, m: u64) -> bool {
+    if rows.is_empty() || rows.len() - 1 != n || rows[0] != 0 || rows[n] != m {
+        return false
+    }
+    for i in 0..n {
+        if rows[i] > rows[i + 1] { return false }
+    }
+    true
+}
+
+/// Validate both tables in one edge pass. Every outbound ID consumes a
+/// distinct matching inbound slot. Equal edge counts imply every backlink
+/// was checked, including its ordering and source range.
+pub fn valid(g: Graph, n: u64) -> bool {
+    let m = g.outgoing.len()
+    if g.incoming.len() != m ||
+        !valid_offsets(g.out_offsets, n, m) ||
+        !valid_offsets(g.in_offsets, n, m) { return false }
+    let next = g.in_offsets.clone()
+    for u in 0..n {
+        let start = g.out_offsets[u]
+        for k in start..g.out_offsets[u + 1] {
+            let v = g.outgoing[k]
+            if v >= n || (k > start && g.outgoing[k - 1] >= v) { return false }
+            let slot = next[v]
+            if slot == g.in_offsets[v + 1] || g.incoming[slot] != u { return false }
+            next[v] = slot + 1
+        }
+    }
+    true
+}
+
+priv fn words(data: [u8]) -> Vec<u64> {
+    let n = data.len() / 8
+    let out = Vec.filled<u64>(n, 0)
+    for i in 0..n { out[i] = data.load_u64_le(i * 8) }
+    out
+}
+
+/// Four little-endian u64 columns with a five-word byte-offset header.
+/// Derive every boundary from the actual byte count before allocating.
+/// The graph section can begin at any alignment in the enclosing file.
+pub fn unpack(data: [u8], n: u64) -> Graph fails { std.Malformed } {
+    let len = data.len()
+    if len < 56 || (len - 56) % 16 != 0 || n > (len - 56) / 16 {
+        fail std.Malformed { at: 0 }
+    }
+    let split = 40 + (len - 40) / 2
+    let width = (n + 1) * 8
+    if data.load_u64_le(0) != 40 || data.load_u64_le(8) != 40 + width ||
+        data.load_u64_le(16) != split || data.load_u64_le(24) != split + width ||
+        data.load_u64_le(32) != len {
+        fail std.Malformed { at: 0 }
+    }
+    let g = Graph {
+        out_offsets: words(data[40..40 + width]),
+        outgoing: words(data[40 + width..split]),
+        in_offsets: words(data[split..split + width]),
+        incoming: words(data[split + width..])
+    }
+    if !valid(g, n) { fail std.Malformed { at: 40 } }
+    g
+}
+
+@derive(Copy)
+priv struct Cursor {
+    priv a: u64
+    priv a_end: u64
+    priv b: u64
+    priv b_end: u64
+}
+
+// Merge both rows lazily. Reciprocal links and self-links appear only once.
+priv fn neighbours(g: Graph, id: u64, dir: Direction) -> Cursor {
+    let a = g.out_offsets[id]
+    let b = g.in_offsets[id]
+    Cursor {
+        a: a, a_end: if dir is .In { a } else { g.out_offsets[id + 1] },
+        b: b, b_end: if dir is .Out { b } else { g.in_offsets[id + 1] }
+    }
+}
+
+priv fn Cursor.next(mut c: Cursor, g: Graph) -> Option<u64> {
+    if c.a == c.a_end && c.b == c.b_end { return .None }
+    let x = if c.a < c.a_end { g.outgoing[c.a] } else { std.u64.MAX }
+    let y = if c.b < c.b_end { g.incoming[c.b] } else { std.u64.MAX }
+    if x <= y { c.a += 1 }
+    if y <= x { c.b += 1 }
+    .Some(std.num.min(x, y))
+}
+
+pub fn links(g: Graph, id: u64, dir: Direction) -> Vec<u64> {
+    if id >= g.out_offsets.len() - 1 { return [] }
+    let it = neighbours(g, id, dir)
+    let ids = Vec.with_capacity<u64>((it.a_end - it.a) + (it.b_end - it.b))
+    while it.next(g) is .Some(v) { ids.push(v) }
+    ids
+}
+
+/// An inferred connection. The witness is the most specific shared file.
+@derive(Copy)
+pub struct Related {
+    pub id: u64
+    pub score: f64
+    pub shared: u64
+    pub via: u64
+}
+
+// Lexicographic max-heap key. Distinct candidates always differ by file ID,
+// so via and degree never affect the top-k order.
+@derive(Copy, Eq, Ord)
+priv struct Rank {
+    priv score: f64
+    priv shared: u64
+    priv reverse_id: u64
+    priv via: u64
+    priv degree: u64
+}
+
+/// Find files exactly two hops away in either direction. Each distinct
+/// neighbour distributes one point equally across its other neighbours.
+/// This discounts index hubs. Reciprocal links count once and self-links
+/// never contribute. Results are suggestions, never new edges.
+pub fn related(g: Graph, id: u64, limit: u64) -> Vec<Related> {
+    let n = g.out_offsets.len() - 1
+    if id >= n || limit == 0 { return [] }
+    let direct = links(g, id, .Both)
+    if direct.is_empty() { return [] }
+    // 0 = unseen, 1 = excluded, any other value = slot plus two.
+    let slots = Vec.filled<u64>(n, 0)
+    slots[id] = 1
+    for u in direct { slots[u] = 1 }
+    let candidates: Vec<Rank> = []
+    let eligible: Vec<u64> = []
+    for u in direct {
+        if u == id { continue }
+        eligible.clear()
+        let degree: u64 = 0
+        let it = neighbours(g, u, .Both)
+        while it.next(g) is .Some(v) {
+            if v == id || v == u { continue }
+            degree += 1
+            if slots[v] != 1 { eligible.push(v) }
+        }
+        if eligible.is_empty() { continue }
+        let weight = 1.0 / degree.to_f64()
+        for v in eligible {
+            if slots[v] == 0 {
+                slots[v] = candidates.len() + 2
+                candidates.push(.{ score: weight, shared: 1, reverse_id: n - v, via: u, degree })
+            } else {
+                let i = slots[v] - 2
+                candidates[i].score += weight
+                candidates[i].shared += 1
+                if degree < candidates[i].degree {
+                    candidates[i].via = u
+                    candidates[i].degree = degree
+                }
+            }
+        }
+    }
+    let count = std.num.min(limit, candidates.len())
+    let heap = std.BinaryHeap.from_vec(move candidates)
+    let result = Vec.with_capacity<Related>(count)
+    while result.len() < count {
+        let .Some(r) = heap.pop() else { break }
+        result.push(.{ id: n - r.reverse_id, score: r.score, shared: r.shared, via: r.via })
+    }
+    result
+}
+
+/// Breadth-first discovery in stable ID order. The origin is its own parent
+/// at depth zero and counts toward the limit. No row buffer per vertex.
+pub fn walk(g: Graph, id: u64, dir: Direction, depth: u64, limit: u64) -> Vec<Visit> {
+    let n = g.out_offsets.len() - 1
+    if id >= n || limit == 0 { return [] }
+    let queue = Vec.with_capacity<Visit>(std.num.min(std.num.min(limit, n), 256))
+    queue.push(.{ id: id, parent: id, depth: 0 })
+    if depth == 0 || limit == 1 { return queue }
+    let seen = Vec.filled<bool>(n, false)
+    seen[id] = true
+    let head: u64 = 0
+    while head < queue.len() {
+        let u = queue[head].id
+        let d = queue[head].depth
+        if d == depth { break }
+        head += 1
+        let it = neighbours(g, u, dir)
+        while it.next(g) is .Some(v) {
+            if seen[v] { continue }
+            seen[v] = true
+            queue.push(.{ id: v, depth: d + 1, parent: u })
+            if queue.len() == limit { return queue }
+        }
+    }
+    queue
+}
+
+// The forward search records parents in discovery order, the reverse search
+// records distance to target. Follow the smallest ID at each decreasing
+// distance so a backward expansion never changes lexicographic tie breaking.
+priv fn join_path(g: Graph, dir: Direction, prev: [u64], remaining: [u64], meeting: u64) -> Vec<u64> {
+    let ids: Vec<u64> = [meeting]
+    let cur = meeting
+    while prev[cur] != cur {
+        cur = prev[cur]
+        ids.push(cur)
+    }
+    ids.reverse()
+    cur = meeting
+    while remaining[cur] > 0 {
+        let it = neighbours(g, cur, dir)
+        let next_distance = remaining[cur] - 1
+        while it.next(g) is .Some(v) {
+            if remaining[v] == next_distance {
+                cur = v
+                ids.push(cur)
+                break
+            }
+        }
+        if remaining[cur] != next_distance { return [] }
+    }
+    ids
+}
+
+/// Shortest path including both endpoints. Expand the smaller frontier,
+/// one BFS level at a time. Missing or disconnected endpoints give [].
+pub fn path(g: Graph, source: u64, target: u64, dir: Direction) -> Vec<u64> {
+    let n = g.out_offsets.len() - 1
+    if source >= n || target >= n { return [] }
+    if source == target { return [source] }
+    let reverse: Direction = match dir { .Out => .In, .In => .Out, .Both => .Both }
+    // Nearby notes commonly share a parent. Intersect small rows before
+    // allocating vault-sized scratch. Keep scanning the source row in case
+    // a direct edge follows the first shared neighbour.
+    let left = neighbours(g, source, dir)
+    let right = neighbours(g, target, reverse)
+    let l = (left.a_end - left.a) + (left.b_end - left.b)
+    let r = (right.a_end - right.a) + (right.b_end - right.b)
+    if l == 0 || r == 0 { return [] }
+    if l + r <= 256 {
+        let via = n
+        let v = right.next(g) ?? n
+        while left.next(g) is .Some(u) {
+            if u == target { return [source, target] }
+            if via == n {
+                while v < u { v = right.next(g) ?? n }
+                if u == v { via = u }
+            }
+        }
+        if via < n { return [source, via, target] }
+    }
+    let prev = Vec.filled<u64>(n, n)
+    let remaining = Vec.filled<u64>(n, n)
+    prev[source] = source
+    remaining[target] = 0
+    let fwd: Vec<u64> = [source]
+    let back: Vec<u64> = [target]
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < fwd.len() && b < back.len() {
+        if fwd.len() - a <= back.len() - b {
+            let end = fwd.len()
+            for i in a..end {
+                let u = fwd[i]
+                let it = neighbours(g, u, dir)
+                while it.next(g) is .Some(v) {
+                    if prev[v] != n { continue }
+                    prev[v] = u
+                    if remaining[v] != n { return join_path(g, dir, prev, remaining, v) }
+                    fwd.push(v)
+                }
+            }
+            a = end
+        } else {
+            let end = back.len()
+            let met = false
+            for i in b..end {
+                let u = back[i]
+                let d = remaining[u] + 1
+                let it = neighbours(g, u, reverse)
+                while it.next(g) is .Some(v) {
+                    if remaining[v] != n { continue }
+                    remaining[v] = d
+                    if prev[v] != n { met = true }
+                    back.push(v)
+                }
+            }
+            b = end
+            if met {
+                for i in a..fwd.len() {
+                    let v = fwd[i]
+                    if remaining[v] != n { return join_path(g, dir, prev, remaining, v) }
+                }
+            }
+        }
+    }
+    []
+}
+
+// Label vertices with their group, then scatter in ID order. This preserves
+// deterministic member order in linear time even for a single large vault.
+priv fn groups(g: Graph, order: [u64], dir: Direction) -> Vec<Vec<u64>> {
+    let n = g.out_offsets.len() - 1
+    let labels = Vec.filled<u64>(n, n)
+    let queue: Vec<u64> = []
+    let parts: Vec<Vec<u64>> = []
+    for index in 0..n {
+        let start = if order.is_empty() { index } else { order[n - 1 - index] }
+        if labels[start] != n { continue }
+        let label = parts.len()
+        labels[start] = label
+        queue.clear()
+        queue.push(start)
+        let head: u64 = 0
+        while head < queue.len() {
+            let it = neighbours(g, queue[head], dir)
+            head += 1
+            while it.next(g) is .Some(v) {
+                if labels[v] == n {
+                    labels[v] = label
+                    queue.push(v)
+                }
+            }
+        }
+        parts.push(Vec.with_capacity<u64>(queue.len()))
+    }
+    for id in 0..n { parts[labels[id]].push(id) }
+    parts
+}
+
+/// Weakly connected components, including singletons, in first-member order.
+pub fn components(g: Graph) -> Vec<Vec<u64>> {
+    let order: Vec<u64> = []
+    groups(g, order, .Both)
+}
+
+@derive(Copy)
+priv struct Frame { priv id: u64, priv next: u64 }
+
+/// Iterative Kosaraju. Deep chains cannot overflow the call stack.
+/// Returns strongly connected groups in source-to-sink order.
+pub fn strong_components(g: Graph) -> Vec<Vec<u64>> {
+    let n = g.out_offsets.len() - 1
+    let seen = Vec.filled<bool>(n, false)
+    let order = Vec.with_capacity<u64>(n)
+    let stack: Vec<Frame> = []
+    for id in 0..n {
+        if seen[id] { continue }
+        seen[id] = true
+        stack.push(.{ id: id, next: g.out_offsets[id] })
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let u = stack[top].id
+            let k = stack[top].next
+            if k == g.out_offsets[u + 1] {
+                order.push(u)
+                stack.truncate(top)
+            } else {
+                stack[top].next += 1
+                let v = g.outgoing[k]
+                if !seen[v] {
+                    seen[v] = true
+                    stack.push(.{ id: v, next: g.out_offsets[v] })
+                }
+            }
+        }
+    }
+    groups(g, order, .In)
+}
+
+pub struct Fragility {
+    pub points: Vec<u64>
+    pub bridges: Vec<Edge>
+}
+
+@derive(Copy)
+priv struct CutFrame {
+    priv id: u64
+    priv low: u64
+    priv row: Cursor
+}
+
+/// Articulation vertices and bridge pairs of the weak graph. An edge means
+/// the entire file-to-file connection, including any reciprocal links.
+/// Iterative low-link DFS, O(vertices + edges) time and O(vertices) scratch.
+pub fn fragility(g: Graph) -> Fragility {
+    let n = g.out_offsets.len() - 1
+    let entered = Vec.filled<u64>(n, 0)
+    let point = Vec.filled<bool>(n, false)
+    let bridge_parent = Vec.filled<u64>(n, n)
+    let emit = Vec.filled<bool>(n, false)
+    let stack: Vec<CutFrame> = []
+    let serial: u64 = 0
+    let bridge_count: u64 = 0
+    for root in 0..n {
+        if entered[root] != 0 { continue }
+        serial += 1
+        entered[root] = serial
+        let children: u64 = 0
+        stack.push(.{ id: root, low: serial, row: neighbours(g, root, .Both) })
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let u = stack[top].id
+            if stack[top].row.next(g) is .Some(v) {
+                if entered[v] == 0 {
+                    if top == 0 { children += 1 }
+                    serial += 1
+                    entered[v] = serial
+                    stack.push(.{ id: v, low: serial, row: neighbours(g, v, .Both) })
+                } else if top > 0 && v != stack[top - 1].id && entered[v] < stack[top].low {
+                    stack[top].low = entered[v]
+                }
+                continue
+            }
+            let low = stack[top].low
+            stack.truncate(top)
+            if top == 0 { break }
+            let p = stack[top - 1].id
+            if low < stack[top - 1].low { stack[top - 1].low = low }
+            // Reaching the parent itself saves the edge, but does not save
+            // the child's connection if the parent vertex is removed.
+            if low >= entered[p] && p != root { point[p] = true }
+            if low > entered[p] {
+                bridge_parent[u] = p
+                bridge_count += 1
+                emit[std.num.min(u, p)] = true
+            }
+        }
+        point[root] = children > 1
+    }
+
+    // Only revisit rows containing at least one smaller bridge endpoint.
+    // Both endpoints are ordered by ID without a comparison sort.
+    let points: Vec<u64> = []
+    let bridges = Vec.with_capacity<Edge>(bridge_count)
+    for u in 0..n {
+        if point[u] { points.push(u) }
+        if !emit[u] { continue }
+        let it = neighbours(g, u, .Both)
+        while it.next(g) is .Some(v) {
+            if u < v && (bridge_parent[v] == u || bridge_parent[u] == v) {
+                bridges.push(.{ src: u, dst: v })
+            }
+        }
+    }
+    Fragility { points, bridges }
+}
+
+// A self-reference is useful evidence but cannot connect two files. CSR
+// rows have unique IDs, so the only nonempty case to exclude is [self].
+priv fn linked(offsets: [u64], ids: [u64], id: u64) -> bool {
+    let start = offsets[id]
+    let count = offsets[id + 1] - start
+    count > 1 || (count == 1 && ids[start] != id)
+}
+
+pub fn no_incoming(g: Graph) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for id in 0..(g.out_offsets.len() - 1) {
+        if !linked(g.in_offsets, g.incoming, id) { ids.push(id) }
+    }
+    ids
+}
+
+/// All isolated files. Filter results to Markdown for the notes-only audit.
+pub fn orphans(g: Graph) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for id in 0..(g.out_offsets.len() - 1) {
+        if !linked(g.out_offsets, g.outgoing, id) && !linked(g.in_offsets, g.incoming, id) { ids.push(id) }
+    }
+    ids
+}
+
+/// Vertices that can be reached but have no outward edges to another file.
+pub fn deadends(g: Graph) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for id in 0..(g.out_offsets.len() - 1) {
+        if !linked(g.out_offsets, g.outgoing, id) && linked(g.in_offsets, g.incoming, id) { ids.push(id) }
+    }
+    ids
+}
+
+test "self-links keep their evidence but cannot hide an isolated file or sink" {
+    let es: Vec<Edge> = [
+        .{ src: 0, dst: 0 }, .{ src: 1, dst: 1 }, .{ src: 2, dst: 2 }, .{ src: 0, dst: 1 }
+    ]
+    let g = build(3, es)
+    assert links(g, 0, .Out) == [0, 1]
+    assert orphans(g) == [2]
+    assert no_incoming(g) == [0, 2]
+    assert deadends(g) == [1]
+}
+
+test "CSR rows are unique, sorted, reciprocal and independent of order" {
+    let es: Vec<Edge> = [
+        .{ src: 2, dst: 1 }, .{ src: 0, dst: 3 }, .{ src: 0, dst: 2 },
+        .{ src: 2, dst: 2 }, .{ src: 0, dst: 1 }, .{ src: 2, dst: 1 },
+        .{ src: 1, dst: 0 }, .{ src: 0, dst: 3 }, .{ src: 1, dst: 2 },
+        .{ src: 5, dst: 0 }, .{ src: 1, dst: std.u64.MAX }
+    ]
+    let g = build(5, es)
+    assert valid(g, 5)
+    assert g.out_offsets == [0, 3, 5, 7, 7, 7]
+    assert g.outgoing == [1, 2, 3, 0, 2, 1, 2]
+    assert g.in_offsets == [0, 1, 3, 6, 7, 7]
+    assert g.incoming == [1, 0, 2, 0, 1, 2, 0]
+    assert links(g, 2, .In) == [0, 1, 2]
+    assert links(g, 2, .Both) == [0, 1, 2]
+    assert links(g, 2, .Out) == [1, 2]
+    assert links(g, 5, .Both).is_empty()
+    assert orphans(g) == [4]
+    assert deadends(g) == [3]
+    es.reverse()
+    let again = build(5, es)
+    assert again.outgoing == g.outgoing
+    assert again.incoming == g.incoming
+}
+
+test "BFS limits, tie breaking, back edges, weak and strong components" {
+    let es: Vec<Edge> = [
+        .{ src: 0, dst: 2 }, .{ src: 2, dst: 3 }, .{ src: 1, dst: 3 },
+        .{ src: 0, dst: 1 }, .{ src: 3, dst: 1 }, .{ src: 4, dst: 4 }
+    ]
+    let g = build(6, es)
+    assert walk(g, 0, .Both, 10, 0).is_empty()
+    assert walk(g, 0, .Out, 0, 9).len() == 1
+    assert walk(g, 0, .Out, 1, 9).len() == 3
+    assert walk(g, 0, .Out, 3, 2).len() == 2
+    let steps = walk(g, 0, .Out, 9, 9)
+    assert steps.len() == 4
+    assert steps[0] == Visit { id: 0, parent: 0, depth: 0 }
+    assert steps[3] == Visit { id: 3, parent: 1, depth: 2 }
+    assert path(g, 0, 3, .Out) == [0, 1, 3]
+    assert path(g, 3, 0, .In) == [3, 1, 0]
+    assert path(g, 3, 0, .Out).is_empty()
+    assert path(g, 3, 3, .Out) == [3]
+    assert path(g, 0, 4, .Both).is_empty()
+    assert path(g, 6, 6, .In).is_empty()
+    assert components(g) == [[0, 1, 2, 3], [4], [5]]
+    assert strong_components(g) == [[5], [4], [0], [2], [1, 3]]
+    assert orphans(g) == [4, 5]
+}
+
+test "empty and corrupt adjacency" {
+    let es: Vec<Edge> = []
+    let g = build(0, es)
+    assert valid(g, 0)
+    assert !valid(g, std.u64.MAX)
+    assert walk(g, 0, .In, 1, 1).is_empty()
+    assert components(g).is_empty()
+    assert strong_components(g).is_empty()
+    let cuts = fragility(g)
+    assert cuts.points.is_empty() && cuts.bridges.is_empty()
+    let bad = Graph { out_offsets: [0, 1, 1], outgoing: [1], in_offsets: [0, 1, 1], incoming: [0] }
+    assert !valid(bad, 2)
+    bad.in_offsets = [0, 0, 1]
+    assert valid(bad, 2)
+    bad.in_offsets[1] = std.u64.MAX
+    assert !valid(bad, 2)
+    bad.in_offsets[1] = 0
+    bad.outgoing[0] = 2
+    assert !valid(bad, 2)
+}
+
+test "deep paths are iterative" {
+    let n: u64 = 4096
+    let es: Vec<Edge> = []
+    for i in 1..n { es.push(.{ src: i - 1, dst: i }) }
+    let g = build(n, es)
+    assert valid(g, n)
+    assert path(g, 0, n - 1, .Out).len() == n
+    assert walk(g, n - 1, .In, n, n).len() == n
+    assert components(g).len() == 1
+    assert strong_components(g).len() == n
+    let cuts = fragility(g)
+    assert cuts.points.len() == n - 2 && cuts.bridges.len() == n - 1
+}
+
+test "unpack checks table boundaries, IDs and backlinks before traversal" {
+    let encoded: Vec<u64> = [40, 64, 72, 96, 104, 0, 1, 1, 1, 0, 0, 1, 0]
+    let data: Vec<u8> = []
+    for x in encoded { data.push_u64_le(x) }
+    let g = unpack(data, 2)?
+    assert path(g, 0, 1, .Out) == [0, 1]
+    assert (try unpack(data, std.u64.MAX)).is_err()
+    let bytes: [u8] = data
+    for cut in 0..bytes.len() {
+        assert (try unpack(bytes[..cut], 2)).is_err()
+    }
+    for i in 0..encoded.len() {
+        data.put_u64_le(i * 8, std.u64.MAX)
+        assert (try unpack(data, 2)).is_err()
+        data.put_u64_le(i * 8, encoded[i])
+    }
+    data.put_u64_le(96, 1)
+    assert (try unpack(data, 2)).is_err()
+}
+
+test "two-hop discovery discounts hubs and reports a real witness" {
+    let es: Vec<Edge> = [
+        .{ src: 0, dst: 0 }, .{ src: 0, dst: 1 }, .{ src: 1, dst: 0 },
+        .{ src: 2, dst: 0 }, .{ src: 3, dst: 0 }, .{ src: 1, dst: 1 },
+        .{ src: 1, dst: 4 }, .{ src: 1, dst: 5 }, .{ src: 1, dst: 6 },
+        .{ src: 7, dst: 1 }, .{ src: 5, dst: 1 }, .{ src: 5, dst: 2 },
+        .{ src: 3, dst: 4 }, .{ src: 2, dst: 5 }, .{ src: 9, dst: 7 }
+    ]
+    let g = build(10, es)
+    let hits = related(g, 0, std.u64.MAX)
+    assert hits.len() == 4
+    assert hits[0].id == 4 && hits[0].score == 1.25
+    assert hits[0].shared == 2 && hits[0].via == 3
+    assert hits[1].id == 5 && hits[1].score == 1.25
+    assert hits[1].shared == 2 && hits[1].via == 2
+    assert hits[2].id == 6 && hits[2].shared == 1 && hits[2].score == 0.25
+    assert hits[3].id == 7 && hits[3].via == 1
+    assert related(g, 0, 1)[0].id == 4
+    assert related(g, 0, 0).is_empty()
+    assert related(g, 8, 3).is_empty()
+    assert related(g, 10, 4).is_empty()
+}
+
+// Every directed graph on four vertices without self-loops. Check shortest
+// distances against an independent Floyd–Warshall closure, including cycles.
+test "all 4096 four-node directed topologies" {
+    let n: u64 = 4
+    for mask in 0..4096 {
+        let edges: Vec<Edge> = []
+        let dist = Vec.filled<u64>(n * n, n)
+        let bit: u64 = 1
+        for i in 0..n {
+            dist[i * n + i] = 0
+            for j in 0..n {
+                if i == j { continue }
+                if mask & bit != 0 {
+                    edges.push(.{ src: i, dst: j })
+                    dist[i * n + j] = 1
+                }
+                bit *= 2
+            }
+        }
+        for k in 0..n {
+            for i in 0..n {
+                for j in 0..n {
+                    let d = dist[i * n + k] + dist[k * n + j]
+                    if d < dist[i * n + j] { dist[i * n + j] = d }
+                }
+            }
+        }
+        let g = build(n, edges)
+        assert valid(g, n)
+        for i in 0..n {
+            for j in 0..n {
+                let d = dist[i * n + j]
+                let count = if d == n { 0 } else { d + 1 }
+                let p = path(g, i, j, .Out)
+                assert p.len() == count
+                if count > 0 { assert p[0] == i && p[count - 1] == j }
+                for k in 1..p.len() { assert dist[p[k - 1] * n + p[k]] == 1 }
+                assert path(g, j, i, .In).len() == count
+            }
+        }
+    }
+}
+
+test "reciprocal file links, cycles, a root articulation and a disconnected pair" {
+    let es: Vec<Edge> = [
+        .{ src: 0, dst: 1 }, .{ src: 1, dst: 0 }, .{ src: 0, dst: 2 },
+        .{ src: 2, dst: 5 }, .{ src: 5, dst: 3 }, .{ src: 3, dst: 2 },
+        .{ src: 5, dst: 4 }, .{ src: 5, dst: 5 }, .{ src: 7, dst: 6 }
+    ]
+    let f = fragility(build(9, es))
+    assert f.points == [0, 2, 5]
+    assert f.bridges.len() == 4
+    assert f.bridges[0].src == 0 && f.bridges[0].dst == 1
+    assert f.bridges[1].src == 0 && f.bridges[1].dst == 2
+    assert f.bridges[2].src == 4 && f.bridges[2].dst == 5
+    assert f.bridges[3].src == 6 && f.bridges[3].dst == 7
+}
+
+// For every simple graph on five vertices, independently delete each
+// vertex and each pair, then count the remaining groups by relabelling.
+test "all 1024 five-node cut sets agree with brute-force removal" {
+    let n: u64 = 5
+    let pairs: Vec<Edge> = []
+    for i in 0..n {
+        for j in (i + 1)..n { pairs.push(.{ src: i, dst: j }) }
+    }
+    for mask in 0..1024 {
+        let edges: Vec<Edge> = []
+        for i in 0..n { edges.push(.{ src: i, dst: i }) }
+        for j in 0..pairs.len() {
+            if mask & (1 << j) == 0 { continue }
+            let e = pairs[j]
+            if j % 3 != 0 { edges.push(e) }
+            if j % 3 != 1 { edges.push(.{ src: e.dst, dst: e.src }) }
+        }
+        let cuts = fragility(build(n, edges))
+        let baseline: u64 = 0
+        let pi: u64 = 0
+        let bi: u64 = 0
+        // 0 is the baseline, then n vertex deletions, then pair deletions.
+        for trial in 0..=(n + pairs.len()) {
+            let labels: Vec<u64> = [0, 1, 2, 3, 4]
+            let count = if trial > 0 && trial <= n { n - 1 } else { n }
+            for j in 0..pairs.len() {
+                if mask & (1 << j) == 0 || trial == n + j + 1 { continue }
+                let e = pairs[j]
+                if trial == e.src + 1 || trial == e.dst + 1 { continue }
+                let a = labels[e.src]
+                let b = labels[e.dst]
+                if a == b { continue }
+                for x in mut labels { if x == b { x = a } }
+                count -= 1
+            }
+            if trial == 0 { baseline = count; continue }
+            if count <= baseline { continue }
+            if trial <= n {
+                assert pi < cuts.points.len() && cuts.points[pi] == trial - 1
+                pi += 1
+            } else {
+                let e = pairs[trial - n - 1]
+                assert bi < cuts.bridges.len() && cuts.bridges[bi].src == e.src && cuts.bridges[bi].dst == e.dst
+                bi += 1
+            }
+        }
+        assert pi == cuts.points.len() && bi == cuts.bridges.len()
+    }
+}

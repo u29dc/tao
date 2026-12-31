@@ -1,6 +1,0 @@
-[runtime]
-# case_policy = "sensitive"
-
-[storage]
-# data_dir = ".tao"
-# db_path = ".tao/index.sqlite"
